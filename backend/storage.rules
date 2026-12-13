@@ -1,0 +1,24 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function member(chatId) {
+      return request.auth != null
+        && request.auth.uid in firestore.get(/databases/(default)/documents/chats/$(chatId)).data.members;
+    }
+    match /chat/{chatId}/{messageId}/{file} {
+      // Upload once, by a member of an active chat; images, videos and voice notes only, max 25 MB.
+      allow create: if member(chatId)
+        && firestore.get(/databases/(default)/documents/chats/$(chatId)).data.status == 'active'
+        && request.resource.size < 25 * 1024 * 1024
+        && request.resource.contentType.matches('(image/(jpeg|png|heic|webp))|(video/(mp4|quicktime))|(audio/(m4a|mp4|aac|x-m4a))')
+        && request.resource.metadata.secret in ['true', 'false']
+        && request.resource.metadata.uploader == request.auth.uid;
+      allow update, delete: if false;
+      // One-time media is never readable directly; it is served by openSecretMedia.
+      allow read: if member(chatId) && resource.metadata.secret != 'true';
+    }
+    match /{all=**} {
+      allow read, write: if false;
+    }
+  }
+}

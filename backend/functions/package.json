@@ -1,0 +1,22 @@
+{
+  "name": "soalef-functions",
+  "private": true,
+  "main": "lib/index.js",
+  "engines": {
+    "node": "22"
+  },
+  "scripts": {
+    "build": "tsc -p .",
+    "test": "npm run build && node --test lib/__tests__/"
+  },
+  "dependencies": {
+    "@apple/app-store-server-library": "^1.5.0",
+    "@google-cloud/vision": "^4.3.3",
+    "firebase-admin": "^13.0.0",
+    "firebase-functions": "^6.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0"
+  }
+}

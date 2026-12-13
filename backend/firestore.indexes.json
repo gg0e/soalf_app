@@ -1,0 +1,9 @@
+{
+  "indexes": [
+    { "collectionGroup": "chats", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "members", "arrayConfig": "CONTAINS" }, { "fieldPath": "lastMessageAt", "order": "DESCENDING" } ] },
+    { "collectionGroup": "reports", "queryScope": "COLLECTION", "fields": [
+      { "fieldPath": "reported", "order": "ASCENDING" }, { "fieldPath": "at", "order": "ASCENDING" } ] }
+  ],
+  "fieldOverrides": []
+}

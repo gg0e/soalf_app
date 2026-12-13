@@ -1,0 +1,91 @@
+rules_version = '2';
+// Principle: clients READ their own data and WRITE only chat messages and call signaling.
+// Everything that affects gems, subscriptions, matching, friendships or moderation is
+// written by Cloud Functions (admin SDK), which bypass these rules.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function isMe(uid) { return signedIn() && request.auth.uid == uid; }
+    function chat(chatId) { return get(/databases/$(database)/documents/chats/$(chatId)).data; }
+    function isMember(chatId) { return signedIn() && request.auth.uid in chat(chatId).members; }
+
+    match /profiles/{uid} {
+      allow read: if signedIn();
+      allow write: if false;
+    }
+
+    match /private/{uid} {
+      allow read: if isMe(uid);
+      allow write: if false;
+      match /{sub=**} {
+        allow read: if isMe(uid);
+        allow write: if false;
+      }
+    }
+
+    match /matchSignals/{uid} {
+      allow read: if isMe(uid);
+      allow write: if false;
+    }
+
+    match /chats/{chatId} {
+      allow read: if signedIn() && request.auth.uid in resource.data.members;
+      allow write: if false;
+
+      match /messages/{messageId} {
+        allow read: if isMember(chatId);
+        allow update, delete: if false;
+        allow create: if isMember(chatId)
+          && chat(chatId).status == 'active'
+          && request.resource.data.from == request.auth.uid
+          && request.resource.data.at == request.time
+          && request.resource.data.keys().hasOnly(['from', 'type', 'text', 'media', 'at', 'replyTo'])
+          && validBody(chatId, messageId, request.resource.data);
+      }
+    }
+
+    function validBody(chatId, messageId, m) {
+      return (m.type == 'text'
+                && m.text is string && m.text.size() > 0 && m.text.size() <= 2000
+                && !('media' in m))
+          || (m.type in ['image', 'video', 'voice']
+                && m.media is map
+                && m.media.keys().hasOnly(['path', 'secret', 'durationMs', 'width', 'height'])
+                && m.media.path is string
+                && m.media.path.matches('chat/' + chatId + '/' + messageId + '/[A-Za-z0-9_.-]+')
+                && m.media.secret is bool
+                && !('text' in m));
+    }
+
+    match /friends/{uid}/list/{friendId} {
+      allow read: if isMe(uid);
+      allow write: if false;
+    }
+
+    match /friendRequests/{id} {
+      allow read: if signedIn() && (resource.data.to == request.auth.uid || resource.data.from == request.auth.uid);
+      allow write: if false;
+    }
+
+    // WebRTC signaling for friend voice calls. Calls are created by the startCall function.
+    match /calls/{callId} {
+      allow read: if signedIn() && request.auth.uid in resource.data.members;
+      allow create, delete: if false;
+      allow update: if signedIn() && request.auth.uid in resource.data.members
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['offer', 'answer', 'status', 'endedAt'])
+        && (!('status' in request.resource.data) || request.resource.data.status in ['ringing', 'accepted', 'declined', 'ended']);
+      match /candidates/{cid} {
+        allow read: if signedIn() && request.auth.uid in get(/databases/$(database)/documents/calls/$(callId)).data.members;
+        allow create: if signedIn() && request.auth.uid in get(/databases/$(database)/documents/calls/$(callId)).data.members
+          && request.resource.data.from == request.auth.uid
+          && request.resource.data.keys().hasOnly(['from', 'candidate', 'sdpMid', 'sdpMLineIndex']);
+        allow update, delete: if false;
+      }
+    }
+
+    // queue, reports, transactions and anything else: server only.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
