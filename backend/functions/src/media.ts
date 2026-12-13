@@ -27,6 +27,7 @@ export const openSecretMedia = onCall(callableOpts, async (req) => {
   if (!m?.media?.secret) fail("not-found", "الملف غير موجود");
   if (m.from === uid) fail("permission-denied", "ما تگدر تفتح رسالتك السرية");
   if (m.viewedAt) fail("failed-precondition", "انشافت مسبقاً");
+  if (m.deleted) fail("not-found", "انحذفت الرسالة");
   if (m.flagged) fail("failed-precondition", "انحذف الملف لمخالفته الشروط");
   if (!m.moderated) fail("failed-precondition", "الصورة بعدها تنفحص، جرّب بعد ثواني");
 
@@ -119,7 +120,8 @@ export const onMessageCreated = onDocumentCreated({ document: "chats/{chatId}/me
   const { chatId, messageId } = event.params;
   if (m.media) await settle(chatId, messageId);
   // Text filter: sexual words, phone numbers, links and handles are hidden for the receiver.
-  const violation = m.type === "text" && m.from !== BOT_UID ? textViolation(String(m.text ?? "")) : null;
+  const violation = m.from === BOT_UID ? null
+    : (m.type === "text" ? textViolation(String(m.text ?? "")) : null) ?? (m.replyTo ? textViolation(String(m.replyTo.preview ?? "")) : null);
   if (violation) await event.data!.ref.update({ flagged: true, flagReason: violation });
 
   const chatRef = db.doc(`chats/${chatId}`);
@@ -131,7 +133,7 @@ export const onMessageCreated = onDocumentCreated({ document: "chats/{chatId}/me
   const lastPush = (chat.lastPushAt?.[peer] as Timestamp | undefined)?.toMillis() ?? 0;
   const push = peer !== BOT_UID && Date.now() - lastPush > PUSH_THROTTLE_MS;
   await chatRef.update({
-    lastMessage: { from: m.from, preview, type: m.type },
+    lastMessage: { id: messageId, from: m.from, preview, type: m.type },
     lastMessageAt: FieldValue.serverTimestamp(),
     msgCount: FieldValue.increment(1),
     [`counts.${m.from}`]: FieldValue.increment(1),
@@ -161,11 +163,44 @@ export const onMessageCreated = onDocumentCreated({ document: "chats/{chatId}/me
 export const registerPushToken = onCall(callableOpts, async (req) => {
   const uid = await requireUser(req, { allowIncomplete: true });
   const token = str(req.data?.token, "token", 4096);
+  // A device belongs to one account at a time: detach it from any other account first.
+  const others = await db.collection("private").where("fcmTokens", "array-contains", token).limit(10).get();
+  await Promise.all(others.docs.filter((d) => d.id !== uid).map((d) => d.ref.update({ fcmTokens: FieldValue.arrayRemove(token) })));
   const ref = db.doc(`private/${uid}`);
   const tokens = ((await ref.get()).data()?.fcmTokens as string[] | undefined) ?? [];
   // Keep the 5 most recent devices.
   const next = [...tokens.filter((t) => t !== token), token].slice(-5);
   await ref.set({ fcmTokens: next }, { merge: true });
+  return { ok: true };
+});
+
+/**
+ * Delete for everyone: the sender removes a message from the chat for both sides (within 24h).
+ * A copy is kept server-side for 30 days only, so reports about it can still be reviewed.
+ */
+export const deleteMessage = onCall(callableOpts, async (req) => {
+  const uid = await requireUser(req);
+  const chatId = str(req.data?.chatId, "المحادثة");
+  const messageId = str(req.data?.messageId, "الرسالة", 40);
+  const chatRef = db.doc(`chats/${chatId}`);
+  const msgRef = db.doc(`chats/${chatId}/messages/${messageId}`);
+  const [chat, msg] = await Promise.all([chatRef.get(), msgRef.get()]);
+  if (!chat.exists || !(chat.data()!.members as string[]).includes(uid)) fail("not-found", "المحادثة غير موجودة");
+  const m = msg.data();
+  if (!m || m.deleted) fail("not-found", "الرسالة غير موجودة");
+  if (m.from !== uid) fail("permission-denied", "تگدر تحذف رسائلك بس");
+  if (Date.now() - ((m.at as Timestamp | undefined)?.toMillis() ?? 0) > 86_400_000) fail("failed-precondition", "تگدر تحذف الرسالة خلال ٢٤ ساعة بس");
+
+  await db.doc(`deletedMessages/${chatId}_${messageId}`).set({
+    ...m, chatId, messageId, deletedAt: FieldValue.serverTimestamp(), expireAt: Timestamp.fromMillis(Date.now() + 30 * 86_400_000),
+  });
+  await msgRef.update({
+    deleted: true, text: FieldValue.delete(), media: FieldValue.delete(), replyTo: FieldValue.delete(),
+  });
+  if (m.media?.path) await getStorage().bucket().file(m.media.path).delete({ ignoreNotFound: true });
+  if (chat.data()!.lastMessage?.id === messageId) {
+    await chatRef.update({ "lastMessage.preview": "انحذفت رسالة" });
+  }
   return { ok: true };
 });
 
@@ -175,6 +210,21 @@ export const unregisterPushToken = onCall(callableOpts, async (req) => {
   if (!uid) return { ok: true };
   const token = str(req.data?.token, "token", 4096);
   await db.doc(`private/${uid}`).update({ fcmTokens: FieldValue.arrayRemove(token) }).catch(() => undefined);
+  if (typeof req.data?.voip === "string") {
+    const priv = (await db.doc(`private/${uid}`).get()).data();
+    if (priv?.voip?.token === req.data.voip) await db.doc(`private/${uid}`).update({ voip: FieldValue.delete() });
+  }
+  return { ok: true };
+});
+
+/** Stores this phone's PushKit token so calls can ring through CallKit. */
+export const registerVoipToken = onCall(callableOpts, async (req) => {
+  const uid = await requireUser(req, { allowIncomplete: true });
+  const token = str(req.data?.token, "token", 200);
+  if (!/^[0-9a-f]{64,200}$/.test(token)) fail("invalid-argument", "token غير صالح");
+  const others = await db.collection("private").where("voip.token", "==", token).limit(10).get();
+  await Promise.all(others.docs.filter((d) => d.id !== uid).map((d) => d.ref.update({ voip: FieldValue.delete() })));
+  await db.doc(`private/${uid}`).set({ voip: { token, sandbox: req.data?.sandbox === true } }, { merge: true });
   return { ok: true };
 });
 

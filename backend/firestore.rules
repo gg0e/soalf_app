@@ -76,11 +76,22 @@ service cloud.firestore {
           && chat(chatId).status == 'active'
           && request.resource.data.from == request.auth.uid
           && request.resource.data.at == request.time
-          && request.resource.data.keys().hasOnly(['from', 'type', 'text', 'media', 'at'])
+          && request.resource.data.keys().hasOnly(['from', 'type', 'text', 'media', 'at', 'replyTo'])
+          && validReply(request.resource.data)
           && getAfter(/databases/$(database)/documents/rate/$(request.auth.uid)).data.lastAt == request.time
           && getAfter(/databases/$(database)/documents/rate/$(request.auth.uid)).data.lastMsg == messageId
           && validBody(chatId, messageId, request.resource.data);
       }
+    }
+
+    // A reply quotes a short preview of an earlier message in the same chat.
+    function validReply(m) {
+      return !('replyTo' in m)
+        || (m.replyTo is map
+            && m.replyTo.keys().hasOnly(['id', 'from', 'preview'])
+            && m.replyTo.id is string && m.replyTo.id.size() > 0 && m.replyTo.id.size() <= 40
+            && m.replyTo.from is string && m.replyTo.from.size() <= 128
+            && m.replyTo.preview is string && m.replyTo.preview.size() <= 120);
     }
 
     function validBody(chatId, messageId, m) {

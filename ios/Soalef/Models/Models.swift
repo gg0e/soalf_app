@@ -34,6 +34,7 @@ struct PrivateData: Codable, Equatable {
 }
 
 struct LastMessage: Codable, Equatable {
+    var id: String?
     var from: String
     var preview: String
     var type: String
@@ -90,6 +91,24 @@ struct Message: Codable, Identifiable, Equatable {
     var flagged: Bool?
     var flagReason: String?
     var moderated: Bool?
+    var replyTo: ReplyRef?
+    var deleted: Bool?
+
+    var isDeleted: Bool { deleted == true }
+    /// Short text used when quoting this message in a reply.
+    var quotePreview: String {
+        switch type {
+        case "text": String((text ?? "").prefix(100))
+        case "voice": "🎤 رسالة صوتية"
+        default: media?.secret == true ? "🔒 صورة سرية" : "📷 صورة"
+        }
+    }
+}
+
+struct ReplyRef: Codable, Equatable {
+    var id: String
+    var from: String
+    var preview: String
 }
 
 struct BlockedUser: Codable, Identifiable {

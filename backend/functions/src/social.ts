@@ -97,7 +97,11 @@ export const reportUser = onCall(callableOpts, async (req) => {
 
   // Evidence for moderators: the last messages of the reported user in this chat.
   const recent = await db.collection(`chats/${chatId}/messages`).orderBy("at", "desc").limit(30).get();
-  const evidence = recent.docs.filter((d) => d.data().from === peer).map((d) => ({ id: d.id, ...d.data() }));
+  const deleted = await db.collection("deletedMessages").where("chatId", "==", chatId).where("from", "==", peer).limit(30).get();
+  const evidence = [
+    ...recent.docs.filter((d) => d.data().from === peer && !d.data().deleted).map((d) => ({ id: d.id, ...d.data() })),
+    ...deleted.docs.map((d) => ({ id: d.data().messageId, deletedByAuthor: true, ...d.data() })),
+  ];
 
   // Only reports from established accounts count towards automatic suspension,
   // so a handful of fresh throwaway accounts cannot silence someone.

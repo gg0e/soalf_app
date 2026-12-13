@@ -8,6 +8,7 @@ import { callableOpts, db, fail, FieldValue, requireUser, str, Timestamp } from 
 import { CALL_RING_MS } from "./config";
 import { rememberRestriction } from "./identity";
 import { accountToken } from "./purchases";
+import { APNS_AUTH_KEY, APNS_KEY_ID, APNS_TEAM_ID, sendVoipCall } from "./voip";
 
 const TURN_KEY_ID = defineSecret("CLOUDFLARE_TURN_KEY_ID");
 const TURN_API_TOKEN = defineSecret("CLOUDFLARE_TURN_API_TOKEN");
@@ -76,7 +77,7 @@ async function inCall(uid: string): Promise<boolean> {
 }
 
 /** Voice calls are for friends only. Returns short-lived TURN credentials so calls connect on any network. */
-export const startCall = onCall({ ...callableOpts, secrets: [TURN_KEY_ID, TURN_API_TOKEN] }, async (req) => {
+export const startCall = onCall({ ...callableOpts, secrets: [TURN_KEY_ID, TURN_API_TOKEN, APNS_KEY_ID, APNS_TEAM_ID, APNS_AUTH_KEY] }, async (req) => {
   const uid = await requireUser(req);
   const peer = str(req.data?.uid, "الصديق", 128);
   if (!(await db.doc(`friends/${uid}/list/${peer}`).get()).exists) fail("permission-denied", "المكالمات للأصدقاء فقط");
@@ -84,9 +85,11 @@ export const startCall = onCall({ ...callableOpts, secrets: [TURN_KEY_ID, TURN_A
   if (await inCall(peer)) fail("failed-precondition", "صديقك بمكالمة ثانية هسه");
   const callRef = db.collection("calls").doc();
   await callRef.set({ caller: uid, callee: peer, members: [uid, peer], status: "ringing", at: Timestamp.now() });
-  const tokens = (await db.doc(`private/${peer}`).get()).data()?.fcmTokens as string[] | undefined;
   const caller = (await db.doc(`profiles/${uid}`).get()).data()?.displayName ?? "صديق";
-  if (tokens?.length) {
+  // Ring through CallKit (works with the app closed); fall back to a normal notification.
+  const rang = await sendVoipCall(peer, { callId: callRef.id, callerName: caller, caller: uid }).catch(() => false);
+  const tokens = (await db.doc(`private/${peer}`).get()).data()?.fcmTokens as string[] | undefined;
+  if (!rang && tokens?.length) {
     await getMessaging().sendEachForMulticast({
       tokens, notification: { title: "مكالمة واردة 📞", body: caller }, data: { callId: callRef.id },
       apns: { payload: { aps: { sound: "default" } } },

@@ -15,6 +15,8 @@ final class ChatModel {
     var error: String?
     var notice: String?
     var uploading = false
+    /// The message the next send replies to.
+    var replyingTo: Message?
 
     private let db = Firestore.firestore()
     private var listeners: [ListenerRegistration] = []
@@ -87,8 +89,10 @@ final class ChatModel {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, chat?.isActive == true else { return }
         let ref = db.collection("chats/\(chatId)/messages").document()
+        var data: [String: Any] = ["from": me, "type": "text", "text": String(t.prefix(2000)), "at": FieldValue.serverTimestamp()]
+        if let reply = takeReply() { data["replyTo"] = reply }
         Task {
-            do { try await commit(ref, ["from": me, "type": "text", "text": String(t.prefix(2000)), "at": FieldValue.serverTimestamp()]) }
+            do { try await commit(ref, data) }
             catch { self.error = "ما انرسلت الرسالة" }
         }
     }
@@ -108,7 +112,9 @@ final class ChatModel {
             var media: [String: Any] = ["path": path, "secret": secret]
             if let durationMs { media["durationMs"] = durationMs }
             if let size { media["width"] = Int(size.width); media["height"] = Int(size.height) }
-            try await commit(ref, ["from": me, "type": type, "media": media, "at": FieldValue.serverTimestamp()])
+            var data: [String: Any] = ["from": me, "type": type, "media": media, "at": FieldValue.serverTimestamp()]
+            if let reply = takeReply() { data["replyTo"] = reply }
+            try await commit(ref, data)
         } catch {
             self.error = "ما انرفع الملف، جرّب مرة ثانية"
         }
@@ -119,6 +125,25 @@ final class ChatModel {
         guard let data = resized.jpegData(compressionQuality: 0.8) else { return }
         await send(media: data, type: "image", contentType: "image/jpeg", ext: "jpg", secret: secret, size: resized.size)
     }
+
+    private func takeReply() -> [String: Any]? {
+        defer { replyingTo = nil }
+        guard let r = replyingTo, let id = r.id, !r.isDeleted else { return nil }
+        return ["id": id, "from": r.from, "preview": String(r.quotePreview.prefix(120))]
+    }
+
+    /// Delete for everyone (own messages, within 24 hours).
+    func canDelete(_ m: Message) -> Bool {
+        m.from == me && !m.isDeleted && (m.at?.dateValue().timeIntervalSinceNow ?? -1e9) > -86_400
+    }
+
+    func delete(_ m: Message) async {
+        guard let id = m.id else { return }
+        do { try await API.call("deleteMessage", ["chatId": chatId, "messageId": id]) }
+        catch { self.error = error.localizedDescription }
+    }
+
+    func senderName(_ uid: String) -> String { uid == me ? "أنت" : (peer?.displayName ?? "") }
 
     // MARK: Typing
 

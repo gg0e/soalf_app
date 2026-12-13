@@ -30,7 +30,7 @@ targets:
         CFBundleLocalizations: [ar]
         UILaunchScreen: { UIColorName: LaunchBackground }
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
-        UIBackgroundModes: [remote-notification]
+        UIBackgroundModes: [remote-notification, voip, audio]
         ITSAppUsesNonExemptEncryption: false
         NSMicrophoneUsageDescription: "سوالف يحتاج المايك حتى ترسل رسائل صوتية وتسوي مكالمات مع أصدقائك."
         NSCameraUsageDescription: "سوالف يحتاج الكاميرا حتى تصوّر وترسل صورة بالمحادثة."

@@ -8,7 +8,20 @@ import WebRTC
 @MainActor @Observable
 final class CallModel: NSObject {
     enum State: Equatable { case connecting, ringing, live, ended(String) }
-    var state: State = .connecting
+    var state: State = .connecting {
+        didSet {
+            if case .ended(let reason) = state, oldValue != state { onEnded?(reason, endedRemotely) }
+            if state == .live, oldValue != .live { onLive?() }
+            if state == .ringing, oldValue != .ringing { onRinging?() }
+        }
+    }
+    /// Hooks for CallManager (CallKit): called once each.
+    var onEnded: ((String, Bool) -> Void)?
+    var onLive: (() -> Void)?
+    var onRinging: (() -> Void)?
+    private var endedRemotely = false
+    /// The Firestore id of this call once known.
+    private(set) var callId: String?
     var muted = false { didSet { audioTrack?.isEnabled = !muted } }
     var speaker = false { didSet { try? AVAudioSession.sharedInstance().overrideOutputAudioPort(speaker ? .speaker : .none) } }
     var seconds = 0
@@ -36,6 +49,7 @@ final class CallModel: NSObject {
         do {
             let r = try await API.call("startCall", ["uid": peer])
             guard let callId = r["callId"] as? String else { throw API.Failure(message: "تعذّر الاتصال") }
+            self.callId = callId
             callRef = Firestore.firestore().document("calls/\(callId)")
             try setup(ice: r["iceServers"])
             let offer = try await pc!.offer(for: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil))
@@ -47,6 +61,7 @@ final class CallModel: NSObject {
                 try? await Task.sleep(for: .seconds(45))
                 guard let self, !Task.isCancelled, self.state == .ringing else { return }
                 self.callRef?.updateData(["status": "missed", "endedAt": FieldValue.serverTimestamp()])
+                self.endedRemotely = true
                 self.hangUp(remote: true, reason: "ما رد")
             }
         } catch { state = .ended((error as? API.Failure)?.message ?? "تعذّر الاتصال") }
@@ -57,11 +72,19 @@ final class CallModel: NSObject {
         guard await AVAudioApplication.requestRecordPermission() else { decline(callId: callId); return }
         do {
             let ref = Firestore.firestore().document("calls/\(callId)")
+            self.callId = callId
             callRef = ref
             let r = try await API.call("getIceServers", ["callId": callId])
             try setup(ice: r["iceServers"])
-            let snap = try await ref.getDocument()
-            guard let o = snap.data()?["offer"] as? [String: String], let sdp = o["sdp"] else { throw API.Failure(message: "انتهت المكالمة") }
+            // The VoIP push can arrive before the caller has written the offer: wait briefly for it.
+            var offer: [String: String]?
+            for _ in 0..<20 {
+                let snap = try await ref.getDocument(source: .server)
+                if let s = snap.data()?["status"] as? String, s != "ringing" { break }
+                if let o = snap.data()?["offer"] as? [String: String] { offer = o; break }
+                try await Task.sleep(for: .milliseconds(500))
+            }
+            guard let sdp = offer?["sdp"] else { throw API.Failure(message: "انتهت المكالمة") }
             try await pc!.setRemoteDescription(RTCSessionDescription(type: .offer, sdp: sdp))
             let answer = try await pc!.answer(for: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil))
             try await pc!.setLocalDescription(answer)
@@ -75,6 +98,10 @@ final class CallModel: NSObject {
         state = .ended("رفضت المكالمة")
     }
 
+    static func decline(callId: String) {
+        Firestore.firestore().document("calls/\(callId)").updateData(["status": "declined"])
+    }
+
     private func setup(ice: Any?) throws {
         let config = RTCConfiguration()
         config.iceServers = Self.parseIce(ice)
@@ -83,9 +110,12 @@ final class CallModel: NSObject {
         let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: ["DtlsSrtpKeyAgreement": "true"])
         guard let pc = Self.factory.peerConnection(with: config, constraints: constraints, delegate: self) else { throw API.Failure(message: "تعذّر الاتصال") }
         self.pc = pc
-        let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth])
-        try session.setActive(true)
+        // CallKit activates the audio session; WebRTC only configures it (manual audio, see CallManager).
+        let rtc = RTCAudioSession.sharedInstance()
+        rtc.lockForConfiguration()
+        try? rtc.setCategory(AVAudioSession.Category.playAndRecord, with: [.allowBluetooth, .allowBluetoothA2DP])
+        try? rtc.setMode(AVAudioSession.Mode.voiceChat)
+        rtc.unlockForConfiguration()
         let source = Self.factory.audioSource(with: RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil))
         let track = Self.factory.audioTrack(with: source, trackId: "audio0")
         pc.add(track, streamIds: ["stream0"])
@@ -97,6 +127,7 @@ final class CallModel: NSObject {
         listeners.append(callRef.addSnapshotListener { [weak self] snap, _ in
             guard let self, let d = snap?.data() else { return }
             if let status = d["status"] as? String, ["declined", "ended", "missed"].contains(status) {
+                self.endedRemotely = true
                 self.hangUp(remote: true, reason: status == "declined" ? "رفض المكالمة" : status == "missed" ? "ما رد" : "انتهت المكالمة")
                 return
             }
@@ -139,7 +170,6 @@ final class CallModel: NSObject {
         timer?.invalidate()
         ringTimeout?.cancel()
         pc?.close(); pc = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         state = .ended(reason)
     }
 
@@ -176,7 +206,7 @@ extension CallModel: RTCPeerConnectionDelegate {
         Task { @MainActor in
             switch newState {
             case .connected, .completed: self.becameLive()
-            case .failed: self.hangUp(reason: "انقطع الاتصال")
+            case .failed: self.endedRemotely = true; self.hangUp(reason: "انقطع الاتصال")
             default: break
             }
         }
@@ -190,166 +220,3 @@ extension CallModel: RTCPeerConnectionDelegate {
     nonisolated func peerConnection(_ pc: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {}
 }
 
-struct CallView: View {
-    let peer: String
-    let profile: Profile?
-    @Environment(Session.self) private var session
-    @Environment(\.dismiss) private var dismiss
-    @State private var model: CallModel?
-
-    var body: some View {
-        VStack(spacing: 18) {
-            Spacer()
-            MaskAvatar(seed: profile?.avatar ?? 0, size: 120)
-            Text(profile?.displayName ?? "").font(.app(.title, .bold))
-            Text(statusText).font(.app(.body)).foregroundStyle(Palette.secondary).monospacedDigit()
-            Spacer()
-            HStack(spacing: 28) {
-                control(model?.muted == true ? "mic.slash.fill" : "mic.fill", "كتم", on: model?.muted == true) { model?.muted.toggle() }
-                Button { model?.hangUp() } label: {
-                    Image(systemName: "phone.down.fill").font(.system(size: 26, weight: .bold)).foregroundStyle(.white)
-                        .frame(width: 76, height: 76).background(Palette.danger, in: Circle())
-                }
-                .accessibilityLabel("إنهاء المكالمة")
-                control("speaker.wave.2.fill", "السماعة", on: model?.speaker == true) { model?.speaker.toggle() }
-            }
-            .padding(.bottom, 40)
-        }
-        .frame(maxWidth: .infinity)
-        .background(Palette.background.ignoresSafeArea())
-        .task {
-            guard model == nil, let me = session.uid else { return }
-            let m = CallModel(me: me, isCaller: true)
-            model = m
-            await m.call(peer: peer)
-        }
-        .onChange(of: model?.state) { _, s in
-            if case .ended = s { Task { try? await Task.sleep(for: .seconds(1.2)); dismiss() } }
-        }
-    }
-
-    private var statusText: String {
-        switch model?.state {
-        case .live: Duration.seconds(model?.seconds ?? 0).formatted(.time(pattern: .minuteSecond))
-        case .ringing: "يرن…"
-        case .ended(let r): r
-        default: "جارٍ الاتصال…"
-        }
-    }
-
-    private func control(_ icon: String, _ label: String, on: Bool, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon).font(.system(size: 22, weight: .semibold))
-                .foregroundStyle(on ? Palette.onAccent : Palette.text)
-                .frame(width: 64, height: 64).background(on ? Palette.orange : Palette.surface, in: Circle())
-        }
-        .accessibilityLabel(label)
-    }
-}
-
-/// Watches for calls ringing for me while the app is open. A ring stays on screen until
-/// its own view closes, so answering (status → accepted) never tears the call down.
-@MainActor @Observable
-final class IncomingCalls {
-    struct Ring: Identifiable { let id: String; let caller: String }
-    var ring: Ring? { didSet { if ring == nil { pickNext() } } }
-    private var listener: ListenerRegistration?
-    private var uid = ""
-    private var latest: [QueryDocumentSnapshot] = []
-    private var handled: Set<String> = []
-    func start(uid: String) {
-        guard listener == nil else { return }
-        listener = Firestore.firestore().collection("calls")
-            .whereField("members", arrayContains: uid).whereField("status", isEqualTo: "ringing")
-            .addSnapshotListener { [weak self] snap, _ in
-                guard let self else { return }
-                self.latest = snap?.documents ?? []
-                self.pickNext()
-            }
-        self.uid = uid
-    }
-
-    /// Shows the next fresh ringing call, also after the previous one was closed.
-    private func pickNext() {
-        guard ring == nil else { return }
-        let fresh = Date.now.addingTimeInterval(-45)
-        let doc = latest.first {
-            !handled.contains($0.documentID) && ($0.data()["callee"] as? String) == uid
-                && (($0.data()["at"] as? Timestamp)?.dateValue() ?? .distantPast) > fresh
-        }
-        if let doc {
-            handled.insert(doc.documentID)
-            ring = Ring(id: doc.documentID, caller: doc.data()["caller"] as? String ?? "")
-        }
-    }
-}
-
-struct IncomingCallView: View {
-    let ring: IncomingCalls.Ring
-    @Environment(Session.self) private var session
-    @Environment(\.dismiss) private var dismiss
-    @State private var profile: Profile?
-    @State private var model: CallModel?
-
-    var body: some View {
-        VStack(spacing: 18) {
-            Spacer()
-            MaskAvatar(seed: profile?.avatar ?? 0, size: 120)
-            Text(profile?.displayName ?? "").font(.app(.title, .bold))
-            Text(status).font(.app(.body)).foregroundStyle(Palette.secondary).monospacedDigit()
-            Spacer()
-            if model == nil {
-                HStack(spacing: 60) {
-                    round("phone.down.fill", Palette.danger, "رفض") { CallModel(me: session.uid ?? "", isCaller: false).decline(callId: ring.id); dismiss() }
-                    round("phone.fill", Palette.success, "رد") {
-                        let m = CallModel(me: session.uid ?? "", isCaller: false); model = m
-                        Task { await m.answer(callId: ring.id) }
-                    }
-                }
-            } else {
-                round("phone.down.fill", Palette.danger, "إنهاء المكالمة") { model?.hangUp() }
-            }
-        }
-        .padding(.bottom, 40).frame(maxWidth: .infinity)
-        .background(Palette.background.ignoresSafeArea())
-        .task { profile = try? await Firestore.firestore().document("profiles/\(ring.caller)").getDocument().data(as: Profile.self) }
-        .task {
-            // Caller hung up (or the ring timed out) before we answered.
-            for await status in CallStatusStream(callId: ring.id).values {
-                if model == nil, ["ended", "missed", "declined"].contains(status) { dismiss(); return }
-            }
-        }
-        .onChange(of: model?.state) { _, s in if case .ended = s { Task { try? await Task.sleep(for: .seconds(1)); dismiss() } } }
-        .sensoryFeedback(.impact(weight: .heavy), trigger: model == nil)
-    }
-
-    private var status: String {
-        switch model?.state {
-        case nil: "مكالمة واردة"
-        case .live: Duration.seconds(model?.seconds ?? 0).formatted(.time(pattern: .minuteSecond))
-        case .ended(let r): r
-        default: "جارٍ الاتصال…"
-        }
-    }
-
-    private func round(_ icon: String, _ color: Color, _ label: String, _ action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: icon).font(.system(size: 26, weight: .bold)).foregroundStyle(.white)
-                .frame(width: 76, height: 76).background(color, in: Circle())
-        }
-        .accessibilityLabel(label)
-    }
-}
-
-/// Status updates of one call document as an async sequence.
-struct CallStatusStream {
-    let callId: String
-    var values: AsyncStream<String> {
-        AsyncStream { cont in
-            let l = Firestore.firestore().document("calls/\(callId)").addSnapshotListener { snap, _ in
-                if let s = snap?.data()?["status"] as? String { cont.yield(s) } else if snap?.exists == false { cont.yield("ended") }
-            }
-            cont.onTermination = { _ in l.remove() }
-        }
-    }
-}

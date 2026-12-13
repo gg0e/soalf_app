@@ -75,6 +75,7 @@ final class Session {
             guard let token = try? await Messaging.messaging().token() else { pushRegisteredFor = nil; return }
             do { try await API.call("registerPushToken", ["token": token]) } catch { pushRegisteredFor = nil }
         }
+        CallManager.shared.registerVoipToken()
     }
 
     // MARK: Sign in with Apple
@@ -115,9 +116,10 @@ final class Session {
     /// never receives this account's notifications.
     func signOut() {
         Task {
-            if let token = try? await Messaging.messaging().token() {
-                try? await API.call("unregisterPushToken", ["token": token])
-            }
+            var data: [String: Any] = ["token": (try? await Messaging.messaging().token()) ?? "none"]
+            if let voip = CallManager.shared.voipToken { data["voip"] = voip }
+            try? await API.call("unregisterPushToken", data)
+            CallManager.shared.endAll()
             try? await Messaging.messaging().deleteToken()
             pushRegisteredFor = nil
             GIDSignIn.sharedInstance.signOut()

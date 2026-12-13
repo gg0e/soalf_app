@@ -24,11 +24,16 @@ brand/      الأيقونة (SVG و PNG 1024)
    ./scripts/fetch-apple-certs.sh                    # شهادات Apple للتحقق من المشتريات
    firebase functions:secrets:set CLOUDFLARE_TURN_KEY_ID
    firebase functions:secrets:set CLOUDFLARE_TURN_API_TOKEN
+   # رنين المكالمات والتطبيق مسكّر (CallKit/PushKit): مفتاح APNs ‎.p8 من Apple Developer ‹ Keys
+   firebase functions:secrets:set APNS_KEY_ID
+   firebase functions:secrets:set APNS_TEAM_ID
+   firebase functions:secrets:set APNS_AUTH_KEY   # الصق محتوى ملف ‎.p8 كامل
    printf "APP_APPLE_ID=1234567890\nDEMO_BOT=on\n" > functions/.env   # رقم التطبيق من App Store Connect
    firebase deploy        # الدوال + القواعد + صفحات الويب
    ```
    - **مهم للأمان:** بـ Firebase Console ‹ App Check ‹ APIs فعّل **Enforce** لـ Cloud Firestore و Cloud Storage. بدونها أي سكربت يملك حساب حقيقي يگدر يكتب مباشرة بدون التطبيق.
-   - بـ Firebase Console ‹ Firestore ‹ TTL: فعّل سياسة TTL على مجموعة `usage` بالحقل `expireAt`.
+   - بـ Firebase Console ‹ Firestore ‹ TTL: فعّل سياسة TTL على مجموعتي `usage` و `deletedMessages` بالحقل `expireAt`.
+   - **CallKit والصين:** Apple ما تسمح بـ CallKit بمتجر الصين. بـ App Store Connect ‹ Pricing and Availability شيل الصين من الدول.
    - بـ Hosting اربط الدومين `soalef.app`، حتى تشتغل روابط الشروط والخصوصية.
    - لحساب خدمة الدوال (Service Account) انطي صلاحية **Service Account Token Creator**. يحتاجها حتى يسوي روابط الصور السرية.
 3. **التطبيق** (يحتاج Mac):

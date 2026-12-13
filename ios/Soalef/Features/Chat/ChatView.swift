@@ -49,6 +49,8 @@ private struct ChatScreen: View {
     @State private var showCamera = false
     @State private var recorder = VoiceRecorder()
     @State private var scrolledID: String?
+    @State private var deleteTarget: Message?
+    @State private var highlighted: String?
     @FocusState private var focused: Bool
 
     private let starters = ["شنو هوايتك؟", "آخر فلم شفته؟", "چاي لو قهوة؟", "شنو أحلى أكلة عندك؟", "سافرت لمكان حلو؟"]
@@ -73,6 +75,12 @@ private struct ChatScreen: View {
         }
         .confirmationDialog("تنهي السالفة؟", isPresented: $confirmSkip, titleVisibility: .visible) {
             Button("إنهاء والبحث عن غيره", role: .destructive) { Task { await model.skip(); onNext() } }
+        }
+        .confirmationDialog("تحذف الرسالة للطرفين؟", isPresented: Binding(get: { deleteTarget != nil }, set: { if !$0 { deleteTarget = nil } }), titleVisibility: .visible) {
+            Button("حذف للجميع", role: .destructive) {
+                if let m = deleteTarget { Task { await model.delete(m) } }
+                deleteTarget = nil
+            }
         }
         .confirmationDialog("تحظر هذا الشخص؟ ما راح يگدر يكلمك أو يطلعلك بعد.", isPresented: $confirmBlock, titleVisibility: .visible) {
             Button("حظر", role: .destructive) { Task { await model.block(); onLeave() } }
@@ -149,7 +157,15 @@ private struct ChatScreen: View {
                         }
                         MessageRow(message: m, mine: m.from == model.me, model: model,
                                    showTime: next?.from != m.from || next.map { gap($0, m) > 300 } ?? true,
-                                   onReport: { reportTarget = ReportTarget(messageId: m.id) })
+                                   onReport: { reportTarget = ReportTarget(messageId: m.id) },
+                                   onReply: { model.replyingTo = m; focused = true },
+                                   onDelete: { deleteTarget = m },
+                                   onJump: { id in
+                                       withAnimation(.snappy) { proxy.scrollTo(id, anchor: .center) }
+                                       highlighted = id
+                                       Task { try? await Task.sleep(for: .seconds(1.2)); highlighted = nil }
+                                   })
+                            .background(highlighted == m.id ? Palette.orange.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 14))
                             .padding(.top, prev?.from == m.from ? 2 : 8)
                             .id(m.id ?? "")
                     }
@@ -216,6 +232,32 @@ private struct ChatScreen: View {
     private var unlocked: Bool { model.chat?.mediaUnlocked == true }
 
     private var composer: some View {
+        VStack(spacing: 0) {
+            if let r = model.replyingTo { replyBar(r) }
+            composerRow
+        }
+        .background(.bar)
+    }
+
+    private func replyBar(_ r: Message) -> some View {
+        HStack(spacing: 10) {
+            Capsule().fill(Palette.orange).frame(width: 3, height: 34)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("رد على \(model.senderName(r.from))").font(.app(.caption, .semibold)).foregroundStyle(Palette.accentText)
+                Text(r.quotePreview).font(.app(.caption)).foregroundStyle(Palette.secondary).lineLimit(1)
+            }
+            Spacer()
+            Button { model.replyingTo = nil } label: {
+                Image(systemName: "xmark.circle.fill").font(.system(size: 20)).foregroundStyle(Palette.tertiary)
+                    .frame(width: 44, height: 44)
+            }
+            .accessibilityLabel("إلغاء الرد")
+        }
+        .padding(.leading, 16).padding(.top, 4)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+
+    private var composerRow: some View {
         HStack(alignment: .bottom, spacing: 8) {
             Menu {
                 if unlocked {
@@ -277,7 +319,7 @@ private struct ChatScreen: View {
             }
         }
         .padding(.horizontal, 8).padding(.vertical, 6)
-        .background(.bar)
+        .animation(.snappy, value: model.replyingTo?.id)
         .sensoryFeedback(.impact(weight: .light), trigger: model.messages.count)
         .toast($recorder.error)
     }

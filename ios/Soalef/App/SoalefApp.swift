@@ -23,6 +23,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, MessagingDelegate, UNU
         FirebaseApp.configure()
         Messaging.messaging().delegate = self
         UNUserNotificationCenter.current().delegate = self
+        // PushKit must be ready at launch so a VoIP push can wake the app and ring through CallKit.
+        MainActor.assumeIsolated { CallManager.shared.startPushKit() }
         return true
     }
 
@@ -41,7 +43,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, MessagingDelegate, UNU
         let chatId = notification.request.content.userInfo["chatId"] as? String
         let active = await MainActor.run { Router.shared.activeChatId }
         if let chatId, chatId == active { return [] }
-        // Incoming calls are shown in-app by the call screen.
+        // Incoming calls ring through CallKit.
         if notification.request.content.userInfo["callId"] != nil { return [] }
         return [.banner, .sound, .list]
     }

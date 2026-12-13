@@ -7,15 +7,34 @@ struct MessageRow: View {
     let model: ChatModel
     var showTime = true
     var onReport: () -> Void = {}
+    var onReply: () -> Void = {}
+    var onDelete: () -> Void = {}
+    var onJump: (String) -> Void = { _ in }
+    @State private var drag: CGFloat = 0
 
     var body: some View {
         HStack(alignment: .bottom) {
             if mine { Spacer(minLength: 56) }
             VStack(alignment: mine ? .trailing : .leading, spacing: 3) {
+                if let r = message.replyTo, !message.isDeleted { quote(r) }
                 content
                     .contextMenu { menu }
                 if showTime { meta }
             }
+            .offset(x: drag)
+            // Swipe sideways to reply, like WhatsApp.
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 20)
+                    .onChanged { v in
+                        guard !message.isDeleted, abs(v.translation.width) > abs(v.translation.height) else { return }
+                        drag = max(-70, min(70, v.translation.width)) * 0.6
+                    }
+                    .onEnded { _ in
+                        if abs(drag) > 35 { onReply() }
+                        withAnimation(.snappy) { drag = 0 }
+                    }
+            )
+            .sensoryFeedback(.impact(weight: .light), trigger: abs(drag) > 35)
             if !mine { Spacer(minLength: 56) }
         }
         // RTL: "leading" is the right edge. Incoming sits right, mine sits left (iOS Arabic convention).
@@ -24,16 +43,44 @@ struct MessageRow: View {
     }
 
     @ViewBuilder private var menu: some View {
-        if message.type == "text", let text = message.text {
+        if !message.isDeleted && message.flagged != true {
+            Button(action: onReply) { Label("رد", systemImage: "arrowshape.turn.up.left") }
+        }
+        if message.type == "text", let text = message.text, !message.isDeleted {
             Button { UIPasteboard.general.string = text } label: { Label("نسخ", systemImage: "doc.on.doc") }
+        }
+        if model.canDelete(message) {
+            Button(role: .destructive, action: onDelete) { Label("حذف للجميع", systemImage: "trash") }
         }
         if !mine {
             Button(role: .destructive, action: onReport) { Label("إبلاغ عن الرسالة", systemImage: "exclamationmark.bubble") }
         }
     }
 
+    private func quote(_ r: ReplyRef) -> some View {
+        Button { onJump(r.id) } label: {
+            HStack(spacing: 8) {
+                Capsule().fill(Palette.orange).frame(width: 3)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(model.senderName(r.from)).font(.app(.caption, .semibold)).foregroundStyle(Palette.accentText)
+                    Text(r.preview).font(.app(.caption)).foregroundStyle(Palette.secondary).lineLimit(2)
+                }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 6)
+            .frame(maxWidth: 240, alignment: .leading)
+            .background(Palette.surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("رد على: \(r.preview)")
+    }
+
     @ViewBuilder private var content: some View {
-        if message.flagged == true {
+        if message.isDeleted {
+            bubble {
+                Label(mine ? "حذفت هاي الرسالة" : "انحذفت هاي الرسالة", systemImage: "trash.slash")
+                    .font(.app(.subheadline)).italic().opacity(0.7)
+            }
+        } else if message.flagged == true {
             bubble { Label(flaggedText, systemImage: "nosign").font(.app(.subheadline)).foregroundStyle(mine ? Palette.onAccent : Palette.secondary) }
         } else {
             switch message.type {

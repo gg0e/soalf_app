@@ -76,6 +76,14 @@ test("message shape is enforced", async () => {
   await assertFails(send(db, "alice", "chats/c1/messages", { from: "alice", type: "video", media: { path: "chat/c1/m6/file.jpg", secret: false }, at: serverTimestamp() }, "m6"));
   await assertSucceeds(send(db, "alice", "chats/c1/messages", { from: "alice", type: "image", media: { path: "chat/c1/m2/file.jpg", secret: true }, at: serverTimestamp() }, "m2"));
 });
+test("replies: short quoted preview only", async () => {
+  const db = as("alice");
+  await assertSucceeds(send(db, "alice", "chats/c1/messages", { from: "alice", type: "text", text: "اي", replyTo: { id: "m1", from: "bob", preview: "شلونك؟" }, at: serverTimestamp() }));
+  await new Promise((r) => setTimeout(r, 700));
+  await assertFails(send(db, "alice", "chats/c1/messages", { from: "alice", type: "text", text: "x", replyTo: { id: "m1", from: "bob", preview: "x".repeat(121) }, at: serverTimestamp() }));
+  await new Promise((r) => setTimeout(r, 700));
+  await assertFails(send(db, "alice", "chats/c1/messages", { from: "alice", type: "text", text: "x", replyTo: { id: "m1", from: "bob", preview: "x", gems: 1 }, at: serverTimestamp() }));
+});
 test("media is locked in a new random chat", async () => {
   await assertFails(send(as("alice"), "alice", "chats/c3/messages", { from: "alice", type: "image", media: { path: "chat/c3/m7/file.jpg", secret: false }, at: serverTimestamp() }, "m7"));
 });

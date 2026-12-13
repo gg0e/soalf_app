@@ -53,7 +53,7 @@ struct RootView: View {
 struct MainTabs: View {
     @Environment(Router.self) private var router
     @Environment(Session.self) private var session
-    @State private var calls = IncomingCalls()
+    @State private var calls = CallManager.shared
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -72,8 +72,10 @@ struct MainTabs: View {
                 .tabItem { Label("حسابي", systemImage: "person.crop.circle.fill") }
                 .tag(Router.Tab.profile)
         }
-        .fullScreenCover(item: $calls.ring) { IncomingCallView(ring: $0) }
-        .onAppear { if let uid = session.uid { calls.start(uid: uid) } }
+        .fullScreenCover(isPresented: Binding(get: { calls.showScreen }, set: { if !$0 { calls.hangUp() } })) {
+            if let call = calls.active { CallScreen(call: call) }
+        }
+        .onAppear { if let uid = session.uid { calls.watchRings(uid: uid) } }
         .task {
             let granted = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
             if granted { UIApplication.shared.registerForRemoteNotifications() }

@@ -50,7 +50,6 @@ struct FriendsView: View {
     @Environment(Session.self) private var session
     @Environment(Router.self) private var router
     @State private var model = FriendsModel()
-    @State private var calling: String?
 
     var body: some View {
         NavigationStack {
@@ -81,7 +80,7 @@ struct FriendsView: View {
                                     .font(.app(.caption)).foregroundStyle(p?.isOnline == true ? Palette.success : Palette.secondary)
                             }
                             Spacer()
-                            Button { calling = f.id } label: { Image(systemName: "phone.fill") }
+                            Button { CallManager.shared.startCall(peer: f.id ?? "", name: p?.displayName ?? "صديق") } label: { Image(systemName: "phone.fill") }
                                 .buttonStyle(.borderless).accessibilityLabel("اتصال")
                             Button { router.openChat(f.chatId) } label: { Image(systemName: "bubble.left.fill") }
                                 .buttonStyle(.borderless).accessibilityLabel("محادثة")
@@ -99,13 +98,9 @@ struct FriendsView: View {
                 }
             }
             .navigationTitle("الأصدقاء")
-            .fullScreenCover(item: Binding(get: { calling.map { CallTarget(uid: $0) } }, set: { calling = $0?.uid })) { t in
-                CallView(peer: t.uid, profile: model.profiles[t.uid])
-            }
         }
         .toast($model.error)
         .onAppear { if let uid = session.uid { model.start(uid: uid) } }
     }
 }
 
-struct CallTarget: Identifiable { let uid: String; var id: String { uid } }
