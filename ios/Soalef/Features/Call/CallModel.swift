@@ -67,7 +67,7 @@ final class CallModel: NSObject {
             ringTimeout = Task { [weak self] in
                 try? await Task.sleep(for: .seconds(45))
                 guard let self, !Task.isCancelled, self.state == .ringing else { return }
-                self.callRef?.updateData(["status": "missed", "endedAt": FieldValue.serverTimestamp()])
+                try? await self.callRef?.updateData(["status": "missed", "endedAt": FieldValue.serverTimestamp()])
                 self.endedRemotely = true
                 self.hangUp(remote: true, reason: "ما رد")
             }
