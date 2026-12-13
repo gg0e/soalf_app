@@ -47,7 +47,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.soalef.app
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        GOOGLE_REVERSED_CLIENT_ID: "com.googleusercontent.apps.REPLACE_ME"
+        GOOGLE_REVERSED_CLIENT_ID: "com.googleusercontent.apps.684334103287-m8pv9mm49uefhu1niija2g5luhd9b6o5"
         DEBUG_INFORMATION_FORMAT: dwarf-with-dsym
     postBuildScripts:
       - name: Crashlytics dSYM upload
