@@ -22,6 +22,9 @@ final class CallModel: NSObject {
     private var callRef: DocumentReference?
     private var listeners: [ListenerRegistration] = []
     private var timer: Timer?
+    private var ringTimeout: Task<Void, Never>?
+    /// Remote ICE candidates that arrive before the remote description is set are held here.
+    private var pendingCandidates: [RTCIceCandidate] = []
     private let me: String
     private let isCaller: Bool
 
@@ -40,6 +43,12 @@ final class CallModel: NSObject {
             try await callRef!.updateData(["offer": ["type": "offer", "sdp": offer.sdp]])
             state = .ringing
             listen()
+            ringTimeout = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(45))
+                guard let self, !Task.isCancelled, self.state == .ringing else { return }
+                self.callRef?.updateData(["status": "missed", "endedAt": FieldValue.serverTimestamp()])
+                self.hangUp(remote: true, reason: "ما رد")
+            }
         } catch { state = .ended((error as? API.Failure)?.message ?? "تعذّر الاتصال") }
     }
 
@@ -87,9 +96,17 @@ final class CallModel: NSObject {
         guard let callRef else { return }
         listeners.append(callRef.addSnapshotListener { [weak self] snap, _ in
             guard let self, let d = snap?.data() else { return }
-            if let status = d["status"] as? String, status == "declined" || status == "ended" { self.hangUp(remote: true, reason: status == "declined" ? "رفض المكالمة" : "انتهت المكالمة") }
-            if self.isCaller, self.pc?.remoteDescription == nil, let a = d["answer"] as? [String: String], let sdp = a["sdp"] {
-                Task { try? await self.pc?.setRemoteDescription(RTCSessionDescription(type: .answer, sdp: sdp)) }
+            if let status = d["status"] as? String, ["declined", "ended", "missed"].contains(status) {
+                self.hangUp(remote: true, reason: status == "declined" ? "رفض المكالمة" : status == "missed" ? "ما رد" : "انتهت المكالمة")
+                return
+            }
+            if self.isCaller, !self.answerApplied, let a = d["answer"] as? [String: String], let sdp = a["sdp"] {
+                self.answerApplied = true
+                self.ringTimeout?.cancel()
+                Task {
+                    try? await self.pc?.setRemoteDescription(RTCSessionDescription(type: .answer, sdp: sdp))
+                    self.flushCandidates()
+                }
             }
         })
         listeners.append(callRef.collection("candidates").whereField("from", isNotEqualTo: me).addSnapshotListener { [weak self] snap, _ in
@@ -97,15 +114,29 @@ final class CallModel: NSObject {
                 let d = ch.document.data()
                 guard let c = d["candidate"] as? String else { return }
                 let cand = RTCIceCandidate(sdp: c, sdpMLineIndex: Int32(d["sdpMLineIndex"] as? Int ?? 0), sdpMid: d["sdpMid"] as? String)
-                Task { try? await self?.pc?.add(cand) }
+                self?.addRemote(cand)
             }
         })
     }
 
+    private var answerApplied = false
+
+    private func addRemote(_ candidate: RTCIceCandidate) {
+        guard let pc, pc.remoteDescription != nil else { pendingCandidates.append(candidate); return }
+        Task { try? await pc.add(candidate) }
+    }
+
+    private func flushCandidates() {
+        let list = pendingCandidates; pendingCandidates.removeAll()
+        list.forEach(addRemote)
+    }
+
     func hangUp(remote: Bool = false, reason: String = "انتهت المكالمة") {
+        if case .ended = state { return }
         if !remote { callRef?.updateData(["status": "ended", "endedAt": FieldValue.serverTimestamp()]) }
         listeners.forEach { $0.remove() }; listeners.removeAll()
         timer?.invalidate()
+        ringTimeout?.cancel()
         pc?.close(); pc = nil
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         state = .ended(reason)
@@ -211,7 +242,8 @@ struct CallView: View {
     }
 }
 
-/// Watches for calls ringing for me while the app is open.
+/// Watches for calls ringing for me while the app is open. A ring stays on screen until
+/// its own view closes, so answering (status → accepted) never tears the call down.
 @MainActor @Observable
 final class IncomingCalls {
     struct Ring: Identifiable { let id: String; let caller: String }
@@ -222,8 +254,12 @@ final class IncomingCalls {
         listener = Firestore.firestore().collection("calls")
             .whereField("members", arrayContains: uid).whereField("status", isEqualTo: "ringing")
             .addSnapshotListener { [weak self] snap, _ in
-                let doc = snap?.documents.first { ($0.data()["callee"] as? String) == uid }
-                self?.ring = doc.map { Ring(id: $0.documentID, caller: $0.data()["caller"] as? String ?? "") }
+                guard let self, self.ring == nil else { return }
+                let fresh = Date.now.addingTimeInterval(-45)
+                let doc = snap?.documents.first {
+                    ($0.data()["callee"] as? String) == uid && (($0.data()["at"] as? Timestamp)?.dateValue() ?? .distantPast) > fresh
+                }
+                if let doc { self.ring = Ring(id: doc.documentID, caller: doc.data()["caller"] as? String ?? "") }
             }
     }
 }
@@ -257,6 +293,12 @@ struct IncomingCallView: View {
         .padding(.bottom, 40).frame(maxWidth: .infinity)
         .background(Palette.background.ignoresSafeArea())
         .task { profile = try? await Firestore.firestore().document("profiles/\(ring.caller)").getDocument().data(as: Profile.self) }
+        .task {
+            // Caller hung up (or the ring timed out) before we answered.
+            for await status in CallStatusStream(callId: ring.id).values {
+                if model == nil, ["ended", "missed", "declined"].contains(status) { dismiss(); return }
+            }
+        }
         .onChange(of: model?.state) { _, s in if case .ended = s { Task { try? await Task.sleep(for: .seconds(1)); dismiss() } } }
         .sensoryFeedback(.impact(weight: .heavy), trigger: model == nil)
     }
@@ -276,5 +318,18 @@ struct IncomingCallView: View {
                 .frame(width: 76, height: 76).background(color, in: Circle())
         }
         .accessibilityLabel(label)
+    }
+}
+
+/// Status updates of one call document as an async sequence.
+struct CallStatusStream {
+    let callId: String
+    var values: AsyncStream<String> {
+        AsyncStream { cont in
+            let l = Firestore.firestore().document("calls/\(callId)").addSnapshotListener { snap, _ in
+                if let s = snap?.data()?["status"] as? String { cont.yield(s) } else if snap?.exists == false { cont.yield("ended") }
+            }
+            cont.onTermination = { _ in l.remove() }
+        }
     }
 }

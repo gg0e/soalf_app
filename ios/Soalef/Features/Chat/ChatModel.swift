@@ -24,6 +24,8 @@ final class ChatModel {
         self.me = me
     }
 
+    var peerId: String? { chat?.peer(of: me) }
+
     func start() {
         guard listeners.isEmpty else { return }
         listeners.append(db.document("chats/\(chatId)").addSnapshotListener { [weak self] snap, _ in
@@ -31,12 +33,12 @@ final class ChatModel {
             let first = self.chat == nil
             self.chat = chat
             if first { self.loadPeer(chat.peer(of: self.me)) }
+            self.markRead()
         })
         listeners.append(db.collection("chats/\(chatId)/messages").order(by: "at").limit(toLast: 200)
             .addSnapshotListener { [weak self] snap, _ in
                 guard let self, let docs = snap?.documents else { return }
                 self.messages = docs.compactMap { try? $0.data(as: Message.self) }
-                self.markRead()
             })
     }
 
@@ -53,25 +55,39 @@ final class ChatModel {
 
     private var lastRead = Date.distantPast
     private func markRead() {
-        guard (chat?.unread?[me] ?? 1) > 0, Date().timeIntervalSince(lastRead) > 2 else { return }
+        guard (chat?.unread?[me] ?? 0) > 0, Date().timeIntervalSince(lastRead) > 2 else { return }
         lastRead = .now
         Task { try? await API.call("markRead", ["chatId": chatId]) }
     }
 
     // MARK: Sending
 
+    /// Every message travels in a batch with the sender's rate marker; the server rules
+    /// reject messages sent faster than one every 600 ms.
+    private var lastSent = Date.distantPast
+    private func commit(_ ref: DocumentReference, _ data: [String: Any]) async throws {
+        let wait = 0.8 - Date.now.timeIntervalSince(lastSent)
+        if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+        lastSent = .now
+        let batch = db.batch()
+        batch.setData(data, forDocument: ref)
+        batch.setData(["lastAt": FieldValue.serverTimestamp()], forDocument: db.document("rate/\(me)"))
+        try await batch.commit()
+    }
+
     func send(text: String) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, chat?.isActive == true else { return }
         let ref = db.collection("chats/\(chatId)/messages").document()
-        ref.setData(["from": me, "type": "text", "text": String(t.prefix(2000)), "at": FieldValue.serverTimestamp()]) { [weak self] err in
-            if err != nil { Task { @MainActor in self?.error = "ما انرسلت الرسالة" } }
+        Task {
+            do { try await commit(ref, ["from": me, "type": "text", "text": String(t.prefix(2000)), "at": FieldValue.serverTimestamp()]) }
+            catch { self.error = "ما انرسلت الرسالة" }
         }
     }
 
     /// Uploads first, then writes the message pointing at the uploaded file.
     func send(media data: Data, type: String, contentType: String, ext: String, secret: Bool, durationMs: Int? = nil, size: CGSize? = nil) async {
-        guard chat?.isActive == true else { return }
+        guard chat?.isActive == true, chat?.mediaUnlocked == true else { return }
         uploading = true
         defer { uploading = false }
         let ref = db.collection("chats/\(chatId)/messages").document()
@@ -84,15 +100,25 @@ final class ChatModel {
             var media: [String: Any] = ["path": path, "secret": secret]
             if let durationMs { media["durationMs"] = durationMs }
             if let size { media["width"] = Int(size.width); media["height"] = Int(size.height) }
-            try await ref.setData(["from": me, "type": type, "media": media, "at": FieldValue.serverTimestamp()])
+            try await commit(ref, ["from": me, "type": type, "media": media, "at": FieldValue.serverTimestamp()])
         } catch {
             self.error = "ما انرفع الملف، جرّب مرة ثانية"
         }
     }
 
     func sendImage(_ image: UIImage, secret: Bool) async {
-        guard let data = image.resizedForUpload().jpegData(compressionQuality: 0.8) else { return }
-        await send(media: data, type: "image", contentType: "image/jpeg", ext: "jpg", secret: secret, size: image.size)
+        let resized = image.resizedForUpload()
+        guard let data = resized.jpegData(compressionQuality: 0.8) else { return }
+        await send(media: data, type: "image", contentType: "image/jpeg", ext: "jpg", secret: secret, size: resized.size)
+    }
+
+    // MARK: Typing
+
+    private var lastTyping = Date.distantPast
+    func userIsTyping() {
+        guard chat?.isActive == true, Date.now.timeIntervalSince(lastTyping) > 3 else { return }
+        lastTyping = .now
+        db.document("chats/\(chatId)").updateData(["typing.\(me)": FieldValue.serverTimestamp()])
     }
 
     // MARK: Actions
@@ -112,31 +138,49 @@ final class ChatModel {
         catch { self.error = error.localizedDescription }
     }
 
-    func report(_ reason: ReportReason, note: String) async {
+    func report(_ reason: ReportReason, note: String, messageId: String? = nil) async {
+        var data: [String: Any] = ["chatId": chatId, "reason": reason.rawValue, "note": note]
+        if let messageId { data["messageId"] = messageId }
         do {
-            try await API.call("reportUser", ["chatId": chatId, "reason": reason.rawValue, "note": note])
+            try await API.call("reportUser", data)
             notice = "وصلنا بلاغك وانحظر المستخدم. شكراً لأنك تحمي المجتمع."
         } catch { self.error = error.localizedDescription }
     }
 
-    func openSecret(_ m: Message) async -> URL? {
+    func openSecret(_ m: Message) async -> UIImage? {
         guard let id = m.id else { return nil }
         do {
             let r = try await API.call("openSecretMedia", ["chatId": chatId, "messageId": id])
-            return (r["url"] as? String).flatMap(URL.init(string:))
-        } catch { self.error = error.localizedDescription; return nil }
+            guard let url = (r["url"] as? String).flatMap(URL.init(string:)) else { return nil }
+            // Ephemeral session: the one-time photo is never written to a disk cache.
+            let (data, _) = try await URLSession(configuration: .ephemeral).data(from: url)
+            return UIImage(data: data)
+        } catch { self.error = (error as? API.Failure)?.message ?? "تعذّر فتح الصورة"; return nil }
     }
 
-    func mediaURL(_ path: String) async -> URL? {
-        try? await Storage.storage().reference(withPath: path).downloadURL()
+    /// Media is fetched through the Storage SDK, so the security rules (member, moderated)
+    /// are checked on every read; no permanent public links are ever created.
+    func mediaData(_ path: String) async -> Data? {
+        if let cached = MediaCache.shared.object(forKey: path as NSString) { return cached as Data }
+        guard let data = try? await Storage.storage().reference(withPath: path).data(maxSize: 10 * 1024 * 1024) else { return nil }
+        MediaCache.shared.setObject(data as NSData, forKey: path as NSString, cost: data.count)
+        return data
     }
+}
+
+enum MediaCache {
+    static let shared: NSCache<NSString, NSData> = {
+        let c = NSCache<NSString, NSData>()
+        c.totalCostLimit = 80 * 1024 * 1024
+        return c
+    }()
 }
 
 extension UIImage {
     /// Caps the long edge at 1600px to keep uploads small and strip camera EXIF/location data.
     func resizedForUpload(maxEdge: CGFloat = 1600) -> UIImage {
         let scale = min(1, maxEdge / max(size.width, size.height))
-        let target = CGSize(width: size.width * scale, height: size.height * scale)
+        let target = CGSize(width: (size.width * scale).rounded(), height: (size.height * scale).rounded())
         let format = UIGraphicsImageRendererFormat(); format.scale = 1
         return UIGraphicsImageRenderer(size: target, format: format).image { _ in draw(in: CGRect(origin: .zero, size: target)) }
     }

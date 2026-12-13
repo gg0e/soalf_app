@@ -2,7 +2,7 @@ import { test, before, after, beforeEach } from "node:test";
 import assert from "node:assert";
 import { readFileSync } from "node:fs";
 import { initializeTestEnvironment, assertFails, assertSucceeds } from "@firebase/rules-unit-testing";
-import { doc, getDoc, setDoc, updateDoc, serverTimestamp, addDoc, collection } from "firebase/firestore";
+import { doc, getDoc, setDoc, updateDoc, serverTimestamp, collection, writeBatch } from "firebase/firestore";
 import { ref, uploadBytes, getBytes } from "firebase/storage";
 
 let env;
@@ -20,12 +20,22 @@ beforeEach(async () => {
     const db = ctx.firestore();
     await setDoc(doc(db, "private/alice"), { gems: 30, onboarded: true });
     await setDoc(doc(db, "profiles/alice"), { displayName: "alice" });
-    await setDoc(doc(db, "chats/c1"), { members: ["alice", "bob"], status: "active", kind: "random" });
+    await setDoc(doc(db, "chats/c1"), { members: ["alice", "bob"], status: "active", kind: "random", msgCount: 12 });
+    await setDoc(doc(db, "chats/c3"), { members: ["alice", "bob"], status: "active", kind: "random", msgCount: 2 });
     await setDoc(doc(db, "chats/c2"), { members: ["alice", "bob"], status: "ended", kind: "random" });
-    await setDoc(doc(db, "calls/k1"), { members: ["alice", "bob"], status: "ringing" });
+    await setDoc(doc(db, "calls/k1"), { members: ["alice", "bob"], caller: "alice", callee: "bob", status: "ringing" });
   });
 });
 const as = (uid) => env.authenticatedContext(uid).firestore();
+// Every message is sent together with the sender's rate marker, as the app does.
+const send = (db, uid, path, data, id) => {
+  const b = writeBatch(db);
+  const c = collection(db, path);
+  b.set(id ? doc(c, id) : doc(c), data);
+  b.set(doc(db, `rate/${uid}`), { lastAt: serverTimestamp() });
+  return b.commit();
+};
+const addDoc = (c, data) => send(c.firestore, data.from === "bob" ? "alice" : data.from, c.path, data);
 
 test("gems cannot be written by the owner", async () => {
   await assertFails(updateDoc(doc(as("alice"), "private/alice"), { gems: 999999 }));
@@ -59,8 +69,27 @@ test("message shape is enforced", async () => {
   const c = collection(as("alice"), "chats/c1/messages");
   await assertFails(addDoc(c, { from: "alice", type: "text", text: "x".repeat(2001), at: serverTimestamp() }));
   await assertFails(addDoc(c, { from: "alice", type: "text", text: "x", gems: 5, at: serverTimestamp() }));
-  await assertFails(setDoc(doc(c, "m1"), { from: "alice", type: "image", media: { path: "chat/OTHER/m1/a.jpg", secret: false }, at: serverTimestamp() }));
-  await assertSucceeds(setDoc(doc(c, "m2"), { from: "alice", type: "image", media: { path: "chat/c1/m2/a.jpg", secret: true }, at: serverTimestamp() }));
+  const db = as("alice");
+  await assertFails(send(db, "alice", "chats/c1/messages", { from: "alice", type: "image", media: { path: "chat/OTHER/m1/file.jpg", secret: false }, at: serverTimestamp() }, "m1"));
+  await assertFails(send(db, "alice", "chats/c1/messages", { from: "alice", type: "text", text: "x", replyTo: { huge: "x" }, at: serverTimestamp() }));
+  await assertFails(send(db, "alice", "chats/c1/messages", { from: "alice", type: "video", media: { path: "chat/c1/m6/file.jpg", secret: false }, at: serverTimestamp() }, "m6"));
+  await assertSucceeds(send(db, "alice", "chats/c1/messages", { from: "alice", type: "image", media: { path: "chat/c1/m2/file.jpg", secret: true }, at: serverTimestamp() }, "m2"));
+});
+test("media is locked in a new random chat", async () => {
+  await assertFails(send(as("alice"), "alice", "chats/c3/messages", { from: "alice", type: "image", media: { path: "chat/c3/m7/file.jpg", secret: false }, at: serverTimestamp() }, "m7"));
+});
+test("messages need the rate marker and are throttled", async () => {
+  const db = as("alice");
+  await assertFails(setDoc(doc(collection(db, "chats/c1/messages")), { from: "alice", type: "text", text: "no marker", at: serverTimestamp() }));
+  await assertSucceeds(send(db, "alice", "chats/c1/messages", { from: "alice", type: "text", text: "1", at: serverTimestamp() }));
+  await assertFails(send(db, "alice", "chats/c1/messages", { from: "alice", type: "text", text: "2", at: serverTimestamp() }));
+  await assertFails(setDoc(doc(db, "rate/bob"), { lastAt: serverTimestamp() }));
+});
+test("typing: own key only, nothing else on the chat", async () => {
+  await assertSucceeds(updateDoc(doc(as("alice"), "chats/c1"), { "typing.alice": serverTimestamp() }));
+  await assertFails(updateDoc(doc(as("alice"), "chats/c1"), { "typing.bob": serverTimestamp() }));
+  await assertFails(updateDoc(doc(as("alice"), "chats/c1"), { status: "ended", "typing.alice": serverTimestamp() }));
+  await assertFails(updateDoc(doc(as("eve"), "chats/c1"), { "typing.eve": serverTimestamp() }));
 });
 test("messages cannot be edited or deleted by clients", async () => {
   await env.withSecurityRulesDisabled((ctx) => setDoc(doc(ctx.firestore(), "chats/c1/messages/m"), { from: "alice", type: "text", text: "a" }));
@@ -69,17 +98,27 @@ test("messages cannot be edited or deleted by clients", async () => {
 });
 test("call signaling limited to members and allowed fields", async () => {
   await assertSucceeds(updateDoc(doc(as("bob"), "calls/k1"), { answer: { sdp: "x" }, status: "accepted" }));
+  await assertFails(updateDoc(doc(as("bob"), "calls/k1"), { offer: { sdp: "evil" } }));
   await assertFails(updateDoc(doc(as("bob"), "calls/k1"), { members: ["bob", "eve"] }));
   await assertFails(updateDoc(doc(as("eve"), "calls/k1"), { status: "ended" }));
 });
-test("secret media cannot be downloaded directly; normal media can", async () => {
+test("media: uploads checked, readable only after moderation, secret never directly", async () => {
   const st = env.authenticatedContext("alice").storage();
-  await assertSucceeds(uploadBytes(ref(st, "chat/c1/m2/a.jpg"), new Uint8Array([1, 2, 3]), { contentType: "image/jpeg", customMetadata: { secret: "true", uploader: "alice" } }));
-  await assertSucceeds(uploadBytes(ref(st, "chat/c1/m3/b.jpg"), new Uint8Array([1, 2, 3]), { contentType: "image/jpeg", customMetadata: { secret: "false", uploader: "alice" } }));
+  const meta = (secret) => ({ contentType: "image/jpeg", customMetadata: { secret, uploader: "alice" } });
+  await assertSucceeds(uploadBytes(ref(st, "chat/c1/m2/file.jpg"), new Uint8Array([1, 2, 3]), meta("true")));
+  await assertSucceeds(uploadBytes(ref(st, "chat/c1/m3/file.jpg"), new Uint8Array([1, 2, 3]), meta("false")));
+  await env.withSecurityRulesDisabled(async (ctx) => {
+    await setDoc(doc(ctx.firestore(), "chats/c1/messages/m2"), { from: "alice", moderated: true });
+    await setDoc(doc(ctx.firestore(), "chats/c1/messages/m3"), { from: "alice" });
+  });
   const bobSt = env.authenticatedContext("bob").storage();
-  await assertFails(getBytes(ref(bobSt, "chat/c1/m2/a.jpg")));
-  await assertSucceeds(getBytes(ref(bobSt, "chat/c1/m3/b.jpg")));
-  await assertFails(getBytes(ref(env.authenticatedContext("eve").storage(), "chat/c1/m3/b.jpg")));
-  await assertFails(uploadBytes(ref(st, "chat/c1/m4/x.exe"), new Uint8Array([1]), { contentType: "application/octet-stream", customMetadata: { secret: "false", uploader: "alice" } }));
-  await assertFails(uploadBytes(ref(st, "chat/c2/m5/x.jpg"), new Uint8Array([1]), { contentType: "image/jpeg", customMetadata: { secret: "false", uploader: "alice" } }));
+  await assertFails(getBytes(ref(bobSt, "chat/c1/m2/file.jpg")));     // secret
+  await assertFails(getBytes(ref(bobSt, "chat/c1/m3/file.jpg")));     // not moderated yet
+  await env.withSecurityRulesDisabled((ctx) => updateDoc(doc(ctx.firestore(), "chats/c1/messages/m3"), { moderated: true }));
+  await assertSucceeds(getBytes(ref(bobSt, "chat/c1/m3/file.jpg")));
+  await assertFails(getBytes(ref(env.authenticatedContext("eve").storage(), "chat/c1/m3/file.jpg")));
+  await assertFails(uploadBytes(ref(st, "chat/c1/m4/file.exe"), new Uint8Array([1]), { contentType: "application/octet-stream", customMetadata: { secret: "false", uploader: "alice" } }));
+  await assertFails(uploadBytes(ref(st, "chat/c2/m5/file.jpg"), new Uint8Array([1]), meta("false")));   // ended chat
+  await assertFails(uploadBytes(ref(st, "chat/c3/m8/file.jpg"), new Uint8Array([1]), meta("false")));   // media locked
+  await assertFails(uploadBytes(ref(st, "chat/c1/m3/file.jpg"), new Uint8Array([1]), meta("false")));   // message exists
 });

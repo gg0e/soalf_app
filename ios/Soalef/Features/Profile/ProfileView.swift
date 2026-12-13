@@ -1,4 +1,5 @@
 import SwiftUI
+import FirebaseFirestore
 
 struct ProfileView: View {
     @Environment(Session.self) private var session
@@ -58,6 +59,7 @@ struct ProfileView: View {
                 }
 
                 Section("المساعدة والأمان") {
+                    NavigationLink { BlockedUsersView() } label: { Label("المحظورين", systemImage: "hand.raised.slash") }
                     Link(destination: Links.guidelines) { Label("إرشادات المجتمع", systemImage: "shield.lefthalf.filled") }
                     Link(destination: Links.support) { Label("تواصل مع الدعم", systemImage: "envelope") }
                     Link(destination: Links.terms) { Label("شروط الاستخدام", systemImage: "doc.text") }
@@ -90,7 +92,9 @@ struct ProfileView: View {
                     }
                 }
                 Button("إلغاء", role: .cancel) {}
-            } message: { Text("ما تگدر ترجعه، والمجوهرات المتبقية راح تضيع.") }
+            } message: {
+                Text("ما تگدر ترجعه، والمجوهرات المتبقية راح تضيع. إذا دخلت بـ Apple راح نطلب تأكيد هويتك مرة ثانية.")
+            }
             .overlay { if deleting { ProgressView().controlSize(.large) } }
         }
         .toast($error)
@@ -160,5 +164,44 @@ struct EditProfileView: View {
             do { try await API.call("updateProfile", data); dismiss() } catch { self.error = error.localizedDescription }
             busy = false
         }
+    }
+}
+
+struct BlockedUsersView: View {
+    @Environment(Session.self) private var session
+    @State private var blocked: [BlockedUser] = []
+    @State private var listener: ListenerRegistration?
+    @State private var error: String?
+
+    var body: some View {
+        List {
+            ForEach(blocked) { b in
+                HStack {
+                    MaskAvatar(seed: (b.id ?? "").unicodeScalars.reduce(0) { $0 + Int($1.value) }, size: 40)
+                    Text(b.name ?? "مستخدم").font(.app(.body))
+                    Spacer()
+                    Button("إلغاء الحظر") {
+                        Task {
+                            do { try await API.call("unblockUser", ["uid": b.id ?? ""]) }
+                            catch { self.error = error.localizedDescription }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+        }
+        .overlay {
+            if blocked.isEmpty {
+                ContentUnavailableView("ماكو محظورين", systemImage: "hand.raised.slash", description: Text("الأشخاص اللي تحظرهم يطلعون هنا."))
+            }
+        }
+        .navigationTitle("المحظورين")
+        .toast($error)
+        .onAppear {
+            guard listener == nil, let uid = session.uid else { return }
+            listener = Firestore.firestore().collection("private/\(uid)/blocks").order(by: "at", descending: true)
+                .addSnapshotListener { snap, _ in blocked = snap?.documents.compactMap { try? $0.data(as: BlockedUser.self) } ?? [] }
+        }
+        .onDisappear { listener?.remove(); listener = nil }
     }
 }

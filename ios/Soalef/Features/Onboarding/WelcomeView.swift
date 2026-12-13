@@ -36,7 +36,7 @@ struct WelcomeView: View {
 
                 Button { run { try await session.signInWithGoogle() } } label: {
                     HStack(spacing: 10) {
-                        Image(systemName: "g.circle.fill").font(.system(size: 20))
+                        Image("GoogleG").resizable().frame(width: 20, height: 20)
                         Text("المتابعة مع Google")
                     }
                 }

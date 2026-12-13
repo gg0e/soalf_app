@@ -10,8 +10,11 @@ struct Profile: Codable, Identifiable, Equatable {
     var avatar: Int
     var plus: Bool
     var lastSeen: Timestamp?
+    var bot: Bool?
 
-    var isOnline: Bool { (lastSeen?.dateValue().timeIntervalSinceNow ?? -999) > -120 }
+    var isBot: Bool { bot == true }
+    /// The app pings every 4 minutes while open; the server window is 5 minutes.
+    var isOnline: Bool { (lastSeen?.dateValue().timeIntervalSinceNow ?? -999) > -300 }
     var countryName: String { Countries.name(country) }
 }
 
@@ -22,6 +25,7 @@ struct PrivateData: Codable, Equatable {
     var plusUntil: Timestamp?
     var plusClaimedAt: Timestamp?
     var suspendedUntil: Timestamp?
+    var bannedForever: Bool?
 
     var isPlus: Bool { (plusUntil?.dateValue() ?? .distantPast) > .now }
     var canClaimPlusGems: Bool {
@@ -44,9 +48,21 @@ struct Chat: Codable, Identifiable, Equatable {
     var lastMessageAt: Timestamp?
     var unread: [String: Int]?
     var readAt: [String: Timestamp]?
+    var typing: [String: Timestamp]?
+    var msgCount: Int?
+    var hiddenFor: [String]?
+
+    static let mediaUnlockCount = 10
 
     func peer(of me: String) -> String { members.first { $0 != me } ?? me }
     var isActive: Bool { status == "active" }
+    /// Photos and voice notes open in random chats after a real conversation (server-enforced).
+    var mediaUnlocked: Bool { kind == "friend" || (msgCount ?? 0) >= Self.mediaUnlockCount }
+    func isHidden(for me: String) -> Bool { hiddenFor?.contains(me) == true }
+    func isTyping(_ uid: String, now: Date = .now) -> Bool {
+        guard let t = typing?[uid]?.dateValue() else { return false }
+        return now.timeIntervalSince(t) < 5
+    }
 }
 
 struct MediaInfo: Codable, Equatable {
@@ -60,12 +76,19 @@ struct MediaInfo: Codable, Equatable {
 struct Message: Codable, Identifiable, Equatable {
     @DocumentID var id: String?
     var from: String
-    var type: String            // "text" | "image" | "video" | "voice"
+    var type: String            // "text" | "image" | "voice"
     var text: String?
     var media: MediaInfo?
     @ServerTimestamp var at: Timestamp?
     var viewedAt: Timestamp?
     var flagged: Bool?
+    var moderated: Bool?
+}
+
+struct BlockedUser: Codable, Identifiable {
+    @DocumentID var id: String?
+    var name: String?
+    var at: Timestamp?
 }
 
 struct Friend: Codable, Identifiable {

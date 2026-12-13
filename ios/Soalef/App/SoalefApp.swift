@@ -35,8 +35,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate, MessagingDelegate, UNU
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
-        // Inside the app the chat list updates live; only show a banner for other chats.
-        [.banner, .sound]
+        // No banner for the chat that is already on screen.
+        let chatId = notification.request.content.userInfo["chatId"] as? String
+        let active = await MainActor.run { Router.shared.activeChatId }
+        if let chatId, chatId == active { return [] }
+        // Incoming calls are shown in-app by the call screen.
+        if notification.request.content.userInfo["callId"] != nil { return [] }
+        return [.banner, .sound, .list]
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {

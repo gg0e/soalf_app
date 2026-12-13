@@ -7,10 +7,19 @@ final class Router {
     enum Tab: Hashable { case match, inbox, friends, profile }
     var tab: Tab = .match
     var inboxPath: [String] = []   // chat ids
+    /// The chat on screen right now: its notifications are not shown as banners.
+    var activeChatId: String?
+    /// Set by "سالفة جديدة" anywhere; the match screen starts searching.
+    var newMatchRequest = 0
 
     func openChat(_ chatId: String) {
         tab = .inbox
         inboxPath = [chatId]
+    }
+
+    func startNewMatch() {
+        tab = .match
+        newMatchRequest += 1
     }
 }
 
@@ -45,6 +54,7 @@ struct MainTabs: View {
     @Environment(Router.self) private var router
     @Environment(Session.self) private var session
     @State private var calls = IncomingCalls()
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         @Bindable var router = router
@@ -68,11 +78,12 @@ struct MainTabs: View {
             let granted = (try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge])) ?? false
             if granted { UIApplication.shared.registerForRemoteNotifications() }
         }
-        .task {
-            // Presence: a ping every 60s while the app is open.
+        .task(id: scenePhase) {
+            // Presence: a ping every 4 minutes, only while the app is in the foreground.
+            guard scenePhase == .active else { return }
             while !Task.isCancelled {
                 try? await API.call("heartbeat")
-                try? await Task.sleep(for: .seconds(60))
+                try? await Task.sleep(for: .seconds(240))
             }
         }
     }
@@ -87,16 +98,30 @@ struct SplashView: View {
 struct SuspendedView: View {
     @Environment(Session.self) private var session
     let until: Date
+    @State private var confirmDelete = false
+    @State private var error: String?
+    private var permanent: Bool { until == .distantFuture }
+
     var body: some View {
         VStack(spacing: 16) {
             Image(systemName: "hand.raised.fill").font(.system(size: 48)).foregroundStyle(Palette.accentText)
-            Text("حسابك موقوف مؤقتاً").font(.app(.title2, .bold))
-            Text("وصلتنا بلاغات عن حسابك وراح يرجع يشتغل \(until.formatted(.relative(presentation: .named))). إذا تعتقد صار خطأ تواصل ويانا.")
+            Text(permanent ? "حسابك محظور" : "حسابك موقوف مؤقتاً").font(.app(.title2, .bold))
+            Text(permanent
+                 ? "انحظر حسابك لمخالفة إرشادات المجتمع. إذا تعتقد صار خطأ تواصل ويانا."
+                 : "وصلتنا بلاغات عن حسابك وراح يرجع يشتغل \(until.formatted(.relative(presentation: .named))). إذا تعتقد صار خطأ تواصل ويانا.")
                 .font(.app(.body)).foregroundStyle(Palette.secondary).multilineTextAlignment(.center)
-            Link("تواصل مع الدعم", destination: URL(string: "mailto:support@soalef.app")!)
+            Link("تواصل مع الدعم", destination: Links.support)
                 .buttonStyle(SecondaryButtonStyle())
-            Button("تسجيل الخروج") { session.signOut() }.foregroundStyle(Palette.danger)
+            Button("تسجيل الخروج") { session.signOut() }.foregroundStyle(Palette.text)
+            Button("حذف الحساب نهائياً", role: .destructive) { confirmDelete = true }.font(.app(.footnote))
         }
         .padding(32)
+        .alert("تحذف حسابك نهائياً؟", isPresented: $confirmDelete) {
+            Button("حذف", role: .destructive) {
+                Task { do { try await session.deleteAccount() } catch { self.error = error.localizedDescription } }
+            }
+            Button("إلغاء", role: .cancel) {}
+        }
+        .toast($error)
     }
 }

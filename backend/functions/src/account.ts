@@ -1,22 +1,30 @@
 import { onCall } from "firebase-functions/v2/https";
+import { onSchedule } from "firebase-functions/v2/scheduler";
 import { defineSecret } from "firebase-functions/params";
 import { getAuth } from "firebase-admin/auth";
 import { getStorage } from "firebase-admin/storage";
 import { getMessaging } from "firebase-admin/messaging";
-import { callableOpts, db, fail, requireUser, str } from "./util";
+import { callableOpts, db, fail, FieldValue, requireUser, str, Timestamp } from "./util";
+import { CALL_RING_MS } from "./config";
 
 const TURN_KEY_ID = defineSecret("CLOUDFLARE_TURN_KEY_ID");
 const TURN_API_TOKEN = defineSecret("CLOUDFLARE_TURN_API_TOKEN");
 
 /**
  * In-app account deletion (App Store guideline 5.1.1(v)): removes the profile,
- * wallet, friendships, queue entry, uploaded media and the auth account.
- * Reports about this user are kept for safety, as the privacy policy states.
+ * wallet, friendships, requests, queue entry, uploaded media and the auth account.
+ * Suspended users may delete too. The app revokes the Sign in with Apple token first.
+ * Reports about this user and purchase records are kept, as the privacy policy states.
  */
 export const deleteAccount = onCall(callableOpts, async (req) => {
-  const uid = await requireUser(req, { allowIncomplete: true });
+  const uid = await requireUser(req, { allowIncomplete: true, allowSuspended: true });
   const friends = await db.collection(`friends/${uid}/list`).get();
   for (const f of friends.docs) await db.doc(`friends/${f.id}/list/${uid}`).delete();
+  const [sent, received] = await Promise.all([
+    db.collection("friendRequests").where("from", "==", uid).get(),
+    db.collection("friendRequests").where("to", "==", uid).get(),
+  ]);
+  await Promise.all([...sent.docs, ...received.docs].map((d) => d.ref.delete()));
   const chats = await db.collection("chats").where("members", "array-contains", uid).get();
   for (const c of chats.docs) {
     await c.ref.update({ status: "ended", deletedMember: uid });
@@ -28,33 +36,49 @@ export const deleteAccount = onCall(callableOpts, async (req) => {
     db.doc(`profiles/${uid}`).delete(),
     db.doc(`queue/${uid}`).delete(),
     db.doc(`matchSignals/${uid}`).delete(),
+    db.doc(`rate/${uid}`).delete(),
   ]);
   await getAuth().deleteUser(uid);
   return { ok: true };
 });
+
+async function iceServers(): Promise<unknown> {
+  const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${TURN_KEY_ID.value()}/credentials/generate`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${TURN_API_TOKEN.value()}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ ttl: 3600 }),
+  }).catch(() => null);
+  return r?.ok ? (await r.json()).iceServers : [{ urls: ["stun:stun.cloudflare.com:3478"] }];
+}
+
+async function inCall(uid: string): Promise<boolean> {
+  const live = await db.collection("calls").where("members", "array-contains", uid)
+    .where("status", "in", ["ringing", "accepted"]).limit(5).get();
+  return live.docs.some((d) => {
+    const s = d.data();
+    const at = (s.at as Timestamp).toMillis();
+    return s.status === "ringing" ? at > Date.now() - CALL_RING_MS : at > Date.now() - 4 * 3_600_000;
+  });
+}
 
 /** Voice calls are for friends only. Returns short-lived TURN credentials so calls connect on any network. */
 export const startCall = onCall({ ...callableOpts, secrets: [TURN_KEY_ID, TURN_API_TOKEN] }, async (req) => {
   const uid = await requireUser(req);
   const peer = str(req.data?.uid, "الصديق", 128);
   if (!(await db.doc(`friends/${uid}/list/${peer}`).get()).exists) fail("permission-denied", "المكالمات للأصدقاء فقط");
+  if (await inCall(uid)) fail("failed-precondition", "عندك مكالمة شغالة");
+  if (await inCall(peer)) fail("failed-precondition", "صديقك بمكالمة ثانية هسه");
   const callRef = db.collection("calls").doc();
-  await callRef.set({ caller: uid, callee: peer, members: [uid, peer], status: "ringing", at: new Date() });
+  await callRef.set({ caller: uid, callee: peer, members: [uid, peer], status: "ringing", at: Timestamp.now() });
   const tokens = (await db.doc(`private/${peer}`).get()).data()?.fcmTokens as string[] | undefined;
   const caller = (await db.doc(`profiles/${uid}`).get()).data()?.displayName ?? "صديق";
   if (tokens?.length) {
     await getMessaging().sendEachForMulticast({
       tokens, notification: { title: "مكالمة واردة 📞", body: caller }, data: { callId: callRef.id },
-      apns: { payload: { aps: { sound: "default", "interruption-level": "time-sensitive" } } },
+      apns: { payload: { aps: { sound: "default" } } },
     }).catch(() => undefined);
   }
-  const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${TURN_KEY_ID.value()}/credentials/generate`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${TURN_API_TOKEN.value()}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ ttl: 3600 }),
-  });
-  const ice = r.ok ? (await r.json()).iceServers : { urls: ["stun:stun.cloudflare.com:3478"] };
-  return { callId: callRef.id, iceServers: ice };
+  return { callId: callRef.id, iceServers: await iceServers() };
 });
 
 export const getIceServers = onCall({ ...callableOpts, secrets: [TURN_KEY_ID, TURN_API_TOKEN] }, async (req) => {
@@ -62,10 +86,17 @@ export const getIceServers = onCall({ ...callableOpts, secrets: [TURN_KEY_ID, TU
   const callId = str(req.data?.callId, "المكالمة");
   const call = await db.doc(`calls/${callId}`).get();
   if (!call.exists || !(call.data()!.members as string[]).includes(uid)) fail("not-found", "المكالمة غير موجودة");
-  const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${TURN_KEY_ID.value()}/credentials/generate`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${TURN_API_TOKEN.value()}`, "Content-Type": "application/json" },
-    body: JSON.stringify({ ttl: 3600 }),
-  });
-  return { iceServers: r.ok ? (await r.json()).iceServers : { urls: ["stun:stun.cloudflare.com:3478"] } };
+  return { iceServers: await iceServers() };
+});
+
+/** Unanswered calls become "missed"; calls left open by a crashed app are closed. */
+export const sweepCalls = onSchedule({ schedule: "every 5 minutes", region: "europe-west1" }, async () => {
+  const batch = db.batch();
+  const ringing = await db.collection("calls").where("status", "==", "ringing")
+    .where("at", "<", Timestamp.fromMillis(Date.now() - CALL_RING_MS)).limit(400).get();
+  ringing.docs.forEach((d) => batch.update(d.ref, { status: "missed", endedAt: FieldValue.serverTimestamp() }));
+  const stuck = await db.collection("calls").where("status", "==", "accepted")
+    .where("at", "<", Timestamp.fromMillis(Date.now() - 4 * 3_600_000)).limit(400).get();
+  stuck.docs.forEach((d) => batch.update(d.ref, { status: "ended", endedAt: FieldValue.serverTimestamp() }));
+  if (!ringing.empty || !stuck.empty) await batch.commit();
 });

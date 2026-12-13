@@ -47,9 +47,20 @@ final class Session {
     }
 
     private func updatePhase(docExists: Bool) {
+        if priv.bannedForever == true { phase = .suspended(.distantFuture); return }
         if let until = priv.suspendedUntil?.dateValue(), until > .now { phase = .suspended(until); return }
-        // The private doc is created by a server trigger a moment after sign-up.
-        if !docExists { phase = .loading; return }
+        // The private doc is created by a server trigger a moment after sign-up. If it is slow,
+        // continue to the profile form anyway: completing onboarding creates it too.
+        if !docExists {
+            phase = .loading
+            let current = uid
+            Task { [weak self] in
+                try? await Task.sleep(for: .seconds(6))
+                guard let self, self.uid == current, case .loading = self.phase else { return }
+                self.phase = .needsProfile
+            }
+            return
+        }
         phase = priv.onboarded ? .ready : .needsProfile
     }
 
@@ -92,7 +103,17 @@ final class Session {
         try? Auth.auth().signOut()
     }
 
+    /// Account deletion. Accounts created with Apple must also revoke the Apple token
+    /// (App Store requirement), which needs a fresh authorization from the user.
     func deleteAccount() async throws {
+        if Auth.auth().currentUser?.providerData.contains(where: { $0.providerID == "apple.com" }) == true {
+            let authorizer = AppleAuthorizer()
+            let credential = try await authorizer.authorize()
+            guard let codeData = credential.authorizationCode, let code = String(data: codeData, encoding: .utf8) else {
+                throw API.Failure(message: "تعذّر التحقق من حساب Apple")
+            }
+            try await Auth.auth().revokeToken(withAuthorizationCode: code)
+        }
         try await API.call("deleteAccount")
         signOut()
     }
@@ -100,13 +121,54 @@ final class Session {
     // MARK: Nonce helpers
 
     private static func randomNonce(length: Int = 32) -> String {
-        let chars = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVXYZabcdefghijklmnopqrstuvwxyz-._")
+        // 64 symbols: every byte maps without bias.
+        let chars = Array("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_")
         var bytes = [UInt8](repeating: 0, count: length)
         _ = SecRandomCopyBytes(kSecRandomDefault, length, &bytes)
-        return String(bytes.map { chars[Int($0) % chars.count] })
+        return String(bytes.map { chars[Int($0) & 63] })
     }
 
     private static func sha256(_ s: String) -> String {
         SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// Runs a Sign in with Apple request outside the SwiftUI button (used to re-authorize before deletion).
+@MainActor
+final class AppleAuthorizer: NSObject, ASAuthorizationControllerDelegate, ASAuthorizationControllerPresentationContextProviding {
+    private var continuation: CheckedContinuation<ASAuthorizationAppleIDCredential, Error>?
+
+    func authorize() async throws -> ASAuthorizationAppleIDCredential {
+        let request = ASAuthorizationAppleIDProvider().createRequest()
+        request.requestedScopes = []
+        let controller = ASAuthorizationController(authorizationRequests: [request])
+        controller.delegate = self
+        controller.presentationContextProvider = self
+        return try await withCheckedThrowingContinuation { cont in
+            continuation = cont
+            controller.performRequests()
+        }
+    }
+
+    nonisolated func authorizationController(controller: ASAuthorizationController, didCompleteWithAuthorization authorization: ASAuthorization) {
+        MainActor.assumeIsolated {
+            if let cred = authorization.credential as? ASAuthorizationAppleIDCredential { continuation?.resume(returning: cred) }
+            else { continuation?.resume(throwing: API.Failure(message: "تعذّر التحقق من حساب Apple")) }
+            continuation = nil
+        }
+    }
+
+    nonisolated func authorizationController(controller: ASAuthorizationController, didCompleteWithError error: Error) {
+        MainActor.assumeIsolated {
+            let cancelled = (error as? ASAuthorizationError)?.code == .canceled
+            continuation?.resume(throwing: API.Failure(message: cancelled ? "انلغى الحذف" : "تعذّر التحقق من حساب Apple"))
+            continuation = nil
+        }
+    }
+
+    nonisolated func presentationAnchor(for controller: ASAuthorizationController) -> ASPresentationAnchor {
+        MainActor.assumeIsolated {
+            UIApplication.shared.connectedScenes.compactMap { ($0 as? UIWindowScene)?.keyWindow }.first ?? ASPresentationAnchor()
+        }
     }
 }

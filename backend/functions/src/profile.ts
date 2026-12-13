@@ -3,7 +3,7 @@ import { onSchedule } from "firebase-functions/v2/scheduler";
 import { auth as authV1 } from "firebase-functions/v1";
 import { callableOpts, db, fail, FieldValue, moveGems, oneOf, requireUser, str, Timestamp } from "./util";
 import { cleanName, validateName } from "./names";
-import { MIN_AGE, NAME_COOLDOWN_DAYS, WELCOME_GEMS } from "./config";
+import { MIN_AGE, NAME_COOLDOWN_DAYS, ONLINE_WINDOW_MS, WELCOME_GEMS } from "./config";
 import { COUNTRIES } from "./countries";
 
 export const GENDERS = ["male", "female"] as const;
@@ -17,10 +17,9 @@ function ageOn(birth: Date, now = new Date()): number {
 
 /** Creates the private wallet doc the moment an auth account exists. */
 export const onUserCreated = authV1.user().onCreate(async (user) => {
-  await db.doc(`private/${user.uid}`).set(
-    { gems: 0, onboarded: false, createdAt: FieldValue.serverTimestamp() },
-    { merge: true },
-  );
+  // create() never overwrites: a retried trigger cannot reset a wallet or a finished profile.
+  await db.doc(`private/${user.uid}`).create({ gems: 0, onboarded: false, createdAt: FieldValue.serverTimestamp() })
+    .catch((e) => { if (e?.code !== 6) throw e; }); // 6 = ALREADY_EXISTS
 });
 
 /** First-run profile. Age is verified here (18+) and can never be changed by the client. */
@@ -45,6 +44,7 @@ export const completeOnboarding = onCall(callableOpts, async (req) => {
     // Reads first, then writes: moveGems reads inside the same transaction.
     await moveGems(tx, uid, WELCOME_GEMS, "welcome", "welcome");
     tx.set(privRef, {
+      ...(priv.exists ? {} : { createdAt: FieldValue.serverTimestamp() }),
       onboarded: true,
       birthDate: Timestamp.fromDate(birth),
       nameChangedAt: FieldValue.serverTimestamp(),
@@ -89,16 +89,17 @@ export const updateProfile = onCall(callableOpts, async (req) => {
   return { ok: true };
 });
 
-/** Lightweight presence ping; keeps "online now" honest without letting clients write profiles. */
+/** Presence ping (every 4 minutes while the app is open); keeps "online now" honest without letting clients write profiles. */
 export const heartbeat = onCall(callableOpts, async (req) => {
-  const uid = await requireUser(req);
-  await db.doc(`profiles/${uid}`).update({ lastSeen: FieldValue.serverTimestamp() });
+  const uid = req.auth?.uid;
+  if (!uid) fail("unauthenticated", "سجّل دخولك أولاً");
+  await db.doc(`profiles/${uid}`).update({ lastSeen: FieldValue.serverTimestamp() }).catch(() => undefined);
   return { ok: true };
 });
 
 /** Publishes the "online now" number so clients never need to list profiles. */
 export const updateOnlineCount = onSchedule({ schedule: "every 2 minutes", region: "europe-west1" }, async () => {
-  const since = Timestamp.fromMillis(Date.now() - 120_000);
+  const since = Timestamp.fromMillis(Date.now() - ONLINE_WINDOW_MS);
   const count = (await db.collection("profiles").where("lastSeen", ">", since).count().get()).data().count;
   await db.doc("stats/online").set({ count, at: FieldValue.serverTimestamp() });
 });

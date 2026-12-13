@@ -21,6 +21,13 @@ final class InboxModel {
             }
     }
 
+    var error: String?
+
+    func hide(_ chat: Chat) async {
+        guard let id = chat.id else { return }
+        do { try await API.call("hideChat", ["chatId": id]) } catch { self.error = error.localizedDescription }
+    }
+
     private func loadProfile(_ uid: String) {
         guard profiles[uid] == nil else { return }
         Firestore.firestore().document("profiles/\(uid)").getDocument { [weak self] snap, _ in
@@ -37,7 +44,9 @@ struct InboxView: View {
     @State private var query = ""
 
     private var visible: [Chat] {
-        model.chats.filter { c in
+        let me = session.uid ?? ""
+        return model.chats.filter { c in
+            !c.isHidden(for: me) &&
             (filter == 0 || c.kind == "friend") &&
             (query.isEmpty || (model.profiles[c.peer(of: session.uid ?? "")]?.displayName.contains(query) ?? false))
         }
@@ -52,6 +61,9 @@ struct InboxView: View {
                 ForEach(visible) { chat in
                     NavigationLink(value: chat.id ?? "") { ChatRow(chat: chat, me: session.uid ?? "", profile: model.profiles[chat.peer(of: session.uid ?? "")]) }
                         .listRowBackground(Palette.background)
+                        .swipeActions {
+                            Button(role: .destructive) { Task { await model.hide(chat) } } label: { Label("حذف", systemImage: "trash") }
+                        }
                 }
             }
             .listStyle(.plain)
@@ -68,6 +80,7 @@ struct InboxView: View {
             .navigationTitle("السوالف")
             .navigationDestination(for: String.self) { ChatView(chatId: $0) }
         }
+        .toast($model.error)
         .onAppear { if let uid = session.uid { model.start(uid: uid) } }
     }
 }
@@ -84,6 +97,8 @@ struct ChatRow: View {
                 HStack {
                     Text(profile?.displayName ?? "مجهول").font(.app(.body, .semibold)).lineLimit(1)
                     if profile?.plus == true { Image(systemName: "crown.fill").font(.caption).foregroundStyle(Palette.accentText) }
+                    if profile?.isBot == true { Text("بوت").font(.app(.caption2, .semibold)).foregroundStyle(Palette.secondary)
+                        .padding(.horizontal, 6).padding(.vertical, 2).background(Palette.surface, in: Capsule()) }
                     Spacer()
                     if let at = chat.lastMessageAt?.dateValue() {
                         Text(at, format: .relative(presentation: .numeric, unitsStyle: .narrow))

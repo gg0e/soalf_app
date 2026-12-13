@@ -8,6 +8,8 @@ final class FriendsModel {
     private(set) var profiles: [String: Profile] = [:]
     var error: String?
     private var listeners: [ListenerRegistration] = []
+    /// One live profile listener per person shown, removed when they leave the list.
+    private var profileListeners: [String: ListenerRegistration] = [:]
 
     func start(uid: String) {
         guard listeners.isEmpty else { return }
@@ -15,18 +17,22 @@ final class FriendsModel {
         listeners.append(db.collection("friends/\(uid)/list").addSnapshotListener { [weak self] snap, _ in
             guard let self else { return }
             self.friends = snap?.documents.compactMap { try? $0.data(as: Friend.self) } ?? []
-            self.friends.forEach { if let id = $0.id { self.load(id) } }
+            self.syncProfiles()
         })
         listeners.append(db.collection("friendRequests").whereField("to", isEqualTo: uid).addSnapshotListener { [weak self] snap, _ in
             guard let self else { return }
             self.requests = snap?.documents.compactMap { try? $0.data(as: FriendRequest.self) } ?? []
-            self.requests.forEach { self.load($0.from) }
+            self.syncProfiles()
         })
     }
 
-    private func load(_ uid: String) {
-        Firestore.firestore().document("profiles/\(uid)").addSnapshotListener { [weak self] snap, _ in
-            if let p = try? snap?.data(as: Profile.self) { self?.profiles[uid] = p }
+    private func syncProfiles() {
+        let wanted = Set(friends.compactMap(\.id) + requests.map(\.from))
+        for (uid, l) in profileListeners where !wanted.contains(uid) { l.remove(); profileListeners[uid] = nil }
+        for uid in wanted where profileListeners[uid] == nil {
+            profileListeners[uid] = Firestore.firestore().document("profiles/\(uid)").addSnapshotListener { [weak self] snap, _ in
+                if let p = try? snap?.data(as: Profile.self) { self?.profiles[uid] = p }
+            }
         }
     }
 

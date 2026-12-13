@@ -34,12 +34,15 @@ struct StoreView: View {
 
     private var gemsGrid: some View {
         VStack(alignment: .leading, spacing: 12) {
+            if session.priv.gems < 0 {
+                Text("رصيدك سالب بسبب استرجاع عملية شراء سابقة.").font(.app(.footnote, .semibold)).foregroundStyle(Palette.danger)
+            }
             Text("المجوهرات تستخدمها لفلاتر الجنس والدولة بالمطابقة.").font(.app(.subheadline)).foregroundStyle(Palette.secondary)
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
                 ForEach(store.gems) { p in
                     Button { Task { await store.buy(p) } } label: {
                         VStack(spacing: 10) {
-                            Image(systemName: "diamond.fill").font(.system(size: 28)).foregroundStyle(Palette.orange)
+                            Image(systemName: "diamond.fill").font(.system(size: 28)).foregroundStyle(Palette.accentText)
                             Text(p.displayName).font(.app(.headline, .bold)).foregroundStyle(Palette.text)
                             Text(p.displayPrice).font(.app(.subheadline, .semibold)).foregroundStyle(Palette.onAccent)
                                 .padding(.horizontal, 14).frame(height: 32).background(Palette.orange, in: Capsule())
@@ -56,10 +59,10 @@ struct StoreView: View {
     private var plusCard: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Image(systemName: "crown.fill").foregroundStyle(Palette.orange)
+                Image(systemName: "crown.fill").foregroundStyle(Palette.accentText)
                 Text("سوالف Plus").font(.app(.title2, .bold))
             }
-            ForEach(["٥٠٠ مجوهرة كل شهر", "فلاتر الجنس والدولة مجاناً", "شارة Plus بملفك", "دعم أولوية"], id: \.self) { f in
+            ForEach(["٥٠٠ مجوهرة كل شهر", "فلاتر الجنس والدولة مجاناً", "شارة Plus بملفك"], id: \.self) { f in
                 Label(f, systemImage: "checkmark.circle.fill").font(.app(.body)).foregroundStyle(Palette.text)
                     .symbolRenderingMode(.palette)
             }
@@ -67,7 +70,13 @@ struct StoreView: View {
                 Text("مشترك لحد \(session.priv.plusUntil!.dateValue().formatted(date: .abbreviated, time: .omitted))")
                     .font(.app(.subheadline, .semibold)).foregroundStyle(Palette.accentText)
                 if session.priv.canClaimPlusGems {
-                    Button("استلم ٥٠٠ مجوهرة هذا الشهر") { Task { try? await API.call("claimPlusGems") } }.buttonStyle(PrimaryButtonStyle())
+                    Button("استلم ٥٠٠ مجوهرة هذا الشهر") {
+                        Task {
+                            do { try await API.call("claimPlusGems"); store.message = "انضافت ٥٠٠ مجوهرة 💎" }
+                            catch { store.message = error.localizedDescription }
+                        }
+                    }
+                    .buttonStyle(PrimaryButtonStyle())
                 }
                 Button("إدارة الاشتراك") {
                     Task { if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene { try? await AppStore.showManageSubscriptions(in: scene) } }

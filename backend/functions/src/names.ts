@@ -5,7 +5,7 @@ import { NAME_MAX, NAME_MIN } from "./config";
 const BLOCKED = [
   "admin", "support", "soalef", "سوالف", "الدعم", "ادمن", "مشرف",
   "sex", "porn", "xxx", "nude", "سكس", "نيك", "زب", "كس", "شرموط", "قحب", "عاهر", "منيوك", "طيز",
-  "snap", "insta", "telegram", "whatsapp", "سناب", "انستا", "تلي", "واتس",
+  "snap", "insta", "telegram", "whatsapp", "سناب", "انستا", "تليگرام", "تلغرام", "واتساب",
 ];
 
 const ARABIC = /[؀-ۿ]/;
@@ -29,8 +29,14 @@ export function validateName(raw: string): string | null {
   if (!ALLOWED.test(name)) return "الاسم يحتوي رموز غير مسموحة";
   if (ARABIC.test(name) && LATIN.test(name)) return "لا تخلط عربي وإنگليزي بنفس الاسم";
   if (/\d{4,}/.test(name)) return "ممنوع أرقام هواتف أو حسابات بالاسم";
+  // Long words are blocked anywhere in the name; short ones (≤3 letters) only as a whole word,
+  // so real names such as «زبيدة» or «كسرى» stay allowed.
   const n = normalise(name);
-  const hit = BLOCKED.find((w) => n.includes(normalise(w)));
+  const words = name.split(" ").map(normalise);
+  const hit = BLOCKED.find((w) => {
+    const b = normalise(w);
+    return b.length <= 3 ? (words.includes(b) || n === b) : n.includes(b);
+  });
   if (hit) return "الاسم مخالف، اختار اسم ثاني";
   return null;
 }

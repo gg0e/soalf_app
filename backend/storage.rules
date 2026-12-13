@@ -1,21 +1,26 @@
 rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
-    function member(chatId) {
-      return request.auth != null
-        && request.auth.uid in firestore.get(/databases/(default)/documents/chats/$(chatId)).data.members;
-    }
+    function chatDoc(chatId) { return firestore.get(/databases/(default)/documents/chats/$(chatId)).data; }
+    function msgPath(chatId, messageId) { return /databases/(default)/documents/chats/$(chatId)/messages/$(messageId); }
+    function member(chatId) { return request.auth != null && request.auth.uid in chatDoc(chatId).members; }
+
     match /chat/{chatId}/{messageId}/{file} {
-      // Upload once, by a member of an active chat; images, videos and voice notes only, max 25 MB.
+      // Upload once, before the message exists, by a member of an active chat whose media is unlocked.
       allow create: if member(chatId)
-        && firestore.get(/databases/(default)/documents/chats/$(chatId)).data.status == 'active'
-        && request.resource.size < 25 * 1024 * 1024
-        && request.resource.contentType.matches('(image/(jpeg|png|heic|webp))|(video/(mp4|quicktime))|(audio/(m4a|mp4|aac|x-m4a))')
+        && chatDoc(chatId).status == 'active'
+        && (chatDoc(chatId).kind == 'friend' || chatDoc(chatId).get('msgCount', 0) >= 10)
+        && !firestore.exists(msgPath(chatId, messageId))
         && request.resource.metadata.secret in ['true', 'false']
-        && request.resource.metadata.uploader == request.auth.uid;
+        && request.resource.metadata.uploader == request.auth.uid
+        && ((file == 'file.jpg' && request.resource.contentType == 'image/jpeg' && request.resource.size < 8 * 1024 * 1024)
+            || (file == 'file.m4a' && request.resource.contentType == 'audio/m4a' && request.resource.size < 4 * 1024 * 1024
+                && request.resource.metadata.secret == 'false'));
       allow update, delete: if false;
-      // One-time media is never readable directly; it is served by openSecretMedia.
-      allow read: if member(chatId) && resource.metadata.secret != 'true';
+      // Readable by members only after server moderation; one-time media is served by openSecretMedia only.
+      allow read: if member(chatId)
+        && resource.metadata.secret != 'true'
+        && firestore.get(msgPath(chatId, messageId)).data.get('moderated', false) == true;
     }
     match /{all=**} {
       allow read, write: if false;

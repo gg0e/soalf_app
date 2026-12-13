@@ -6,7 +6,7 @@ import { logger } from "firebase-functions/v2";
 import {
   Environment, JWSTransactionDecodedPayload, NotificationTypeV2, SignedDataVerifier,
 } from "@apple/app-store-server-library";
-import { BUNDLE_ID, GEM_PRODUCTS, PLUS_PRODUCTS } from "./config";
+import { BUNDLE_ID, GEM_PRODUCTS, PLUS_PRODUCTS, SANDBOX_GEM_CAP } from "./config";
 import { callableOpts, db, fail, FieldValue, moveGems, requireUser, Timestamp } from "./util";
 import { isPlus } from "./match";
 
@@ -29,8 +29,10 @@ function getVerifiers(): SignedDataVerifier[] {
   if (!existsSync(CERT_DIR)) throw new Error("Apple root certificates missing: run scripts/fetch-apple-certs.sh");
   const roots = readdirSync(CERT_DIR).filter((f) => f.endsWith(".cer")).map((f) => readFileSync(join(CERT_DIR, f)));
   // Production first; App Review and TestFlight purchases are sandbox, so they are accepted too.
+  // The production verifier needs the app's Apple ID (App Store Connect > App Information).
+  if (!APP_APPLE_ID) logger.error("APP_APPLE_ID is not set: production purchases cannot be verified");
   verifiers = [
-    new SignedDataVerifier(roots, true, Environment.PRODUCTION, BUNDLE_ID, APP_APPLE_ID),
+    ...(APP_APPLE_ID ? [new SignedDataVerifier(roots, true, Environment.PRODUCTION, BUNDLE_ID, APP_APPLE_ID)] : []),
     new SignedDataVerifier(roots, true, Environment.SANDBOX, BUNDLE_ID),
   ];
   return verifiers;
@@ -53,7 +55,10 @@ export function accountToken(uid: string): string {
 
 export const getPurchaseToken = onCall(callableOpts, async (req) => {
   const uid = await requireUser(req);
-  return { token: accountToken(uid) };
+  const token = accountToken(uid);
+  // Lets server notifications find the buyer even if the app never reported the purchase.
+  await db.doc(`purchaseTokens/${token}`).set({ uid });
+  return { token };
 });
 
 async function applyTransaction(uid: string, t: JWSTransactionDecodedPayload) {
@@ -68,7 +73,14 @@ async function applyTransaction(uid: string, t: JWSTransactionDecodedPayload) {
 
     if (GEM_PRODUCTS[productId]) {
       const qty = Math.max(1, t.quantity ?? 1);
-      await moveGems(tx, uid, GEM_PRODUCTS[productId] * qty, `purchase:${productId}`, `tx_${id}`);
+      let grant = GEM_PRODUCTS[productId] * qty;
+      const sandbox = t.environment === Environment.SANDBOX;
+      const privRef = db.doc(`private/${uid}`);
+      const used = sandbox ? (((await tx.get(privRef)).data()?.sandboxGems as number) ?? 0) : 0;
+      // Sandbox purchases are free (TestFlight / App Review): capped per account.
+      if (sandbox) grant = Math.max(0, Math.min(grant, SANDBOX_GEM_CAP - used));
+      if (grant > 0) await moveGems(tx, uid, grant, `purchase:${productId}`, `tx_${id}`);
+      if (sandbox && grant > 0) tx.set(privRef, { sandboxGems: used + grant }, { merge: true });
     } else if (PLUS_PRODUCTS[productId]) {
       const expires = t.expiresDate ? Timestamp.fromMillis(t.expiresDate) : null;
       if (!expires || expires.toMillis() < Date.now()) fail("failed-precondition", "الاشتراك منتهي");
@@ -136,17 +148,22 @@ export const appStoreNotifications = onRequest({ region: "europe-west1" }, async
     const owner = await db.collection("transactions").where("originalTransactionId", "==", t.originalTransactionId).limit(1).get();
     uid = owner.docs[0]?.data().uid;
   }
+  if (!uid && t.appAccountToken) {
+    uid = (await db.doc(`purchaseTokens/${t.appAccountToken.toLowerCase()}`).get()).data()?.uid;
+  }
   if (!uid) { logger.warn("notification for unknown owner", { tx: t.transactionId }); res.status(200).end(); return; }
 
   const type = decoded.notificationType;
   if (type === NotificationTypeV2.REFUND || type === NotificationTypeV2.REVOKE) {
     if (t.productId && GEM_PRODUCTS[t.productId]) {
-      const grant = GEM_PRODUCTS[t.productId] * Math.max(1, t.quantity ?? 1);
-      await db.runTransaction(async (tx) => {
-        const bal = ((await tx.get(db.doc(`private/${uid}`))).data()?.gems as number) ?? 0;
-        const take = Math.min(bal, grant);
-        if (take > 0) await moveGems(tx, uid!, -take, "refund", `refund_${t.transactionId}`);
-      });
+      // Take back exactly what was granted, even if it was spent: the balance may go negative,
+      // which blocks paid features until it is paid off.
+      const granted = (await db.doc(`private/${uid}/ledger/tx_${t.transactionId}`).get()).data()?.delta as number | undefined;
+      if (granted && granted > 0) {
+        await db.runTransaction(async (tx) => {
+          await moveGems(tx, uid!, -granted, "refund", `refund_${t.transactionId}`, true);
+        });
+      }
     } else {
       await setPlus(uid, null);
     }

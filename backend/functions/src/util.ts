@@ -18,11 +18,12 @@ export function fail(code: "invalid-argument" | "failed-precondition" | "permiss
 }
 
 /** Returns the caller's uid; rejects anonymous, unauthenticated and suspended callers. */
-export async function requireUser(req: CallableRequest, opts: { allowIncomplete?: boolean } = {}): Promise<string> {
+export async function requireUser(req: CallableRequest, opts: { allowIncomplete?: boolean; allowSuspended?: boolean } = {}): Promise<string> {
   const uid = req.auth?.uid;
   if (!uid) fail("unauthenticated", "سجّل دخولك أولاً");
   const priv = await db.doc(`private/${uid}`).get();
   const p = priv.data();
+  if (opts.allowSuspended) return uid;
   if (p?.suspendedUntil && (p.suspendedUntil as Timestamp).toMillis() > Date.now()) {
     fail("permission-denied", "حسابك موقوف مؤقتاً");
   }
@@ -41,7 +42,8 @@ export function oneOf<T extends string>(v: unknown, allowed: readonly T[], field
   return v as T;
 }
 
-export interface GemOp { uid: string; delta: number; reason: string; ref: string }
+/** allowNegative is only for refunds: a refunded buyer who already spent the gems goes into debt. */
+export interface GemOp { uid: string; delta: number; reason: string; ref: string; allowNegative?: boolean }
 
 /**
  * Moves gems inside a transaction and writes an immutable ledger entry per op.
@@ -61,7 +63,7 @@ export async function moveGemsMany(tx: Transaction, ops: GemOp[]): Promise<void>
     if (entry.exists) return;
     const balance = balances.get(op.uid) ?? ((wallet.data()?.gems as number) ?? 0);
     const next = balance + op.delta;
-    if (next < 0) fail("resource-exhausted", "رصيد المجوهرات ما يكفي");
+    if (next < 0 && !op.allowNegative) fail("resource-exhausted", "رصيد المجوهرات ما يكفي");
     balances.set(op.uid, next);
     writes.push(() => {
       tx.set(db.doc(`private/${op.uid}`), { gems: next }, { merge: true });
@@ -73,8 +75,8 @@ export async function moveGemsMany(tx: Transaction, ops: GemOp[]): Promise<void>
   writes.forEach((w) => w());
 }
 
-export async function moveGems(tx: Transaction, uid: string, delta: number, reason: string, ref: string): Promise<void> {
-  await moveGemsMany(tx, [{ uid, delta, reason, ref }]);
+export async function moveGems(tx: Transaction, uid: string, delta: number, reason: string, ref: string, allowNegative = false): Promise<void> {
+  await moveGemsMany(tx, [{ uid, delta, reason, ref, allowNegative }]);
 }
 
 export function chatIdFor(a: string, b: string): string {

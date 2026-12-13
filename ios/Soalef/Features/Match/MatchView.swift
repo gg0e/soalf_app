@@ -8,43 +8,68 @@ final class MatchModel {
     var error: String?
     var onlineCount: Int?
     private var signal: ListenerRegistration?
+    private var stats: ListenerRegistration?
+    private var searchTask: Task<Void, Never>?
+    private var searchStarted = Date.distantPast
 
     func listen(uid: String) {
-        signal?.remove()
+        guard signal == nil else { return }
         signal = Firestore.firestore().document("matchSignals/\(uid)").addSnapshotListener { [weak self] snap, _ in
-            guard let self, let data = snap?.data() else { return }
-            if let chatId = data["chatId"] as? String, self.state == .searching {
-                self.state = .matched(chatId)
-            } else if data["searching"] as? Bool == false, self.state == .searching {
-                self.state = .idle
-                self.error = "ما لقينا أحد هالمرة، جرّب مرة ثانية"
+            guard let self, self.state == .searching, let data = snap?.data() else { return }
+            // Ignore signals left over from an earlier search.
+            let at = (data["at"] as? Timestamp)?.dateValue() ?? .distantPast
+            guard at > self.searchStarted.addingTimeInterval(-2) else { return }
+            if let chatId = data["chatId"] as? String {
+                self.found(chatId)
+            } else if data["reason"] as? String == "gems" {
+                self.stopSearch()
+                self.error = "خلص رصيد المجوهرات للفلتر"
             }
         }
-        Task {
-            let snap = try? await Firestore.firestore().document("stats/online").getDocument()
-            self.onlineCount = snap?.data()?["count"] as? Int
+        stats = Firestore.firestore().document("stats/online").addSnapshotListener { [weak self] snap, _ in
+            self?.onlineCount = snap?.data()?["count"] as? Int
         }
     }
 
+    /// Polls the server while searching: keeps our queue entry fresh and retries pairing.
     func start(gender: String, country: String) {
+        guard state != .searching else { return }
         state = .searching
-        Task {
-            do {
-                let r = try await API.call("findMatch", ["gender": gender, "country": country])
-                if r["status"] as? String == "matched", let id = r["chatId"] as? String { state = .matched(id) }
-            } catch {
-                state = .idle
-                self.error = error.localizedDescription
+        searchStarted = .now
+        searchTask?.cancel()
+        searchTask = Task {
+            while !Task.isCancelled, state == .searching {
+                do {
+                    let r = try await API.call("findMatch", ["gender": gender, "country": country])
+                    if r["status"] as? String == "matched", let id = r["chatId"] as? String { found(id); return }
+                } catch {
+                    if !Task.isCancelled { stopSearch(); self.error = error.localizedDescription }
+                    return
+                }
+                if Date.now.timeIntervalSince(searchStarted) > 120 {
+                    cancel(); error = "ما لقينا أحد هالمرة، جرّب مرة ثانية"; return
+                }
+                try? await Task.sleep(for: .seconds(6))
             }
         }
+    }
+
+    private func found(_ chatId: String) {
+        guard state == .searching else { return }
+        searchTask?.cancel()
+        state = .matched(chatId)
+    }
+
+    private func stopSearch() {
+        searchTask?.cancel()
+        state = .idle
     }
 
     func cancel() {
-        state = .idle
+        guard state == .searching else { return }
+        stopSearch()
         Task { try? await API.call("cancelMatch") }
     }
-
-    deinit { signal?.remove() }
 }
 
 struct MatchView: View {
@@ -55,6 +80,7 @@ struct MatchView: View {
     @State private var country = "any"
     @State private var showStore = false
     @State private var showCountry = false
+    @Environment(\.scenePhase) private var scenePhase
 
     private var filtered: Bool { gender != "any" || country != "any" }
 
@@ -82,9 +108,9 @@ struct MatchView: View {
                             Picker("أسولف مع", selection: $gender) {
                                 Text("الكل").tag("any"); Text("شباب").tag("male"); Text("بنات").tag("female")
                             }
-                            .pickerStyle(.segmented).frame(width: 190)
+                            .pickerStyle(.segmented).fixedSize()
                         }
-                        .padding(.horizontal, 16).frame(height: 54)
+                        .padding(.horizontal, 16).frame(minHeight: 54)
                         Divider().padding(.leading, 16)
                         Button { showCountry = true } label: {
                             HStack {
@@ -94,7 +120,7 @@ struct MatchView: View {
                                     .foregroundStyle(Palette.secondary)
                                 Image(systemName: "chevron.left").font(.caption.bold()).foregroundStyle(Palette.tertiary)
                             }
-                            .padding(.horizontal, 16).frame(height: 54)
+                            .padding(.horizontal, 16).frame(minHeight: 54)
                         }
                     }
                     .disabled(model.state == .searching)
@@ -107,7 +133,7 @@ struct MatchView: View {
                     if model.state == .searching {
                         Button("إلغاء البحث") { model.cancel() }.buttonStyle(SecondaryButtonStyle())
                     } else {
-                        Button("ابدأ سالفة") { model.start(gender: gender, country: country) }
+                        Button("ابدأ سالفة") { startSearch() }
                             .buttonStyle(PrimaryButtonStyle())
                     }
                 }
@@ -123,14 +149,29 @@ struct MatchView: View {
             .navigationDestination(isPresented: Binding(
                 get: { if case .matched = model.state { true } else { false } },
                 set: { if !$0 { model.state = .idle } })) {
-                if case .matched(let id) = model.state { ChatView(chatId: id) }
+                if case .matched(let id) = model.state {
+                    ChatView(chatId: id, onNext: { startSearch() })
+                }
             }
             .sheet(isPresented: $showStore) { StoreView() }
             .sheet(isPresented: $showCountry) { CountryPicker(selection: $country, allowAny: true) }
         }
         .toast($model.error)
         .onAppear { if let uid = session.uid { model.listen(uid: uid) } }
+        .onChange(of: router.newMatchRequest) { _, _ in
+            if case .matched = model.state { model.state = .idle }
+            Task { try? await Task.sleep(for: .milliseconds(400)); startSearch() }
+        }
+        // Leaving the app stops the search, so nobody is matched with an empty phone.
+        .onChange(of: scenePhase) { _, phase in if phase == .background { model.cancel() } }
         .sensoryFeedback(.success, trigger: model.state) { _, new in if case .matched = new { true } else { false } }
+    }
+}
+
+extension MatchView {
+    private func startSearch() {
+        if filtered && !session.priv.isPlus && session.priv.gems < 5 { showStore = true; return }
+        model.start(gender: gender, country: country)
     }
 }
 

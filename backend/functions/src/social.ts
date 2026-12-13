@@ -1,6 +1,6 @@
 import { onCall } from "firebase-functions/v2/https";
 import { callableOpts, chatIdFor, db, fail, FieldValue, oneOf, requireUser, str, Timestamp } from "./util";
-import { AUTO_SUSPEND_REPORTS } from "./config";
+import { AUTO_SUSPEND_REPORTS, AUTO_SUSPEND_URGENT_REPORTS, BOT_UID, TRUSTED_REPORTER_AGE_MS } from "./config";
 
 const REPORT_REASONS = ["harassment", "threat", "minor", "nudity", "spam", "fake", "hate", "other"] as const;
 
@@ -15,7 +15,8 @@ async function sharedChat(uid: string, chatId: string): Promise<{ peer: string; 
 export const sendFriendRequest = onCall(callableOpts, async (req) => {
   const uid = await requireUser(req);
   const { peer } = await sharedChat(uid, str(req.data?.chatId, "المحادثة"));
-  if ((await db.doc(`private/${peer}/blocks/${uid}`).get()).exists) fail("permission-denied", "ما تگدر ترسل طلب");
+  if (peer === BOT_UID) fail("failed-precondition", "البوت ما يگدر يصير صديق 🤖");
+  if ((await db.doc(`private/${peer}/blocks/${uid}`).get()).exists || (await db.doc(`private/${uid}/blocks/${peer}`).get()).exists) fail("permission-denied", "ما تگدر ترسل طلب");
   if ((await db.doc(`friends/${uid}/list/${peer}`).get()).exists) fail("already-exists", "انتو أصدقاء أصلاً");
   const reverse = await db.doc(`friendRequests/${peer}_${uid}`).get();
   if (reverse.exists) return accept(uid, peer);
@@ -44,7 +45,8 @@ export const respondFriendRequest = onCall(callableOpts, async (req) => {
   const from = str(req.data?.from, "الطلب", 128);
   const ref = db.doc(`friendRequests/${from}_${uid}`);
   if (!(await ref.get()).exists) fail("not-found", "الطلب غير موجود");
-  if (req.data?.accept === true) return accept(uid, from);
+  const blocked = (await db.doc(`private/${uid}/blocks/${from}`).get()).exists || (await db.doc(`private/${from}/blocks/${uid}`).get()).exists;
+  if (req.data?.accept === true && !blocked) return accept(uid, from);
   await ref.delete();
   return { status: "declined" };
 });
@@ -52,11 +54,12 @@ export const respondFriendRequest = onCall(callableOpts, async (req) => {
 export const removeFriend = onCall(callableOpts, async (req) => {
   const uid = await requireUser(req);
   const peer = str(req.data?.uid, "الصديق", 128);
+  if (!(await db.doc(`friends/${uid}/list/${peer}`).get()).exists) fail("not-found", "مو صديقك");
   const chatId = chatIdFor(uid, peer);
   const batch = db.batch();
   batch.delete(db.doc(`friends/${uid}/list/${peer}`));
   batch.delete(db.doc(`friends/${peer}/list/${uid}`));
-  batch.set(db.doc(`chats/${chatId}`), { status: "ended" }, { merge: true });
+  batch.update(db.doc(`chats/${chatId}`), { status: "ended" });
   await batch.commit();
   return { ok: true };
 });
@@ -71,8 +74,9 @@ export const blockUser = onCall(callableOpts, async (req) => {
 
 async function blockPair(uid: string, peer: string) {
   const shared = await db.collection("chats").where("members", "array-contains", uid).get();
+  const name = (await db.doc(`profiles/${peer}`).get()).data()?.displayName ?? "مستخدم";
   const batch = db.batch();
-  batch.set(db.doc(`private/${uid}/blocks/${peer}`), { at: FieldValue.serverTimestamp() });
+  batch.set(db.doc(`private/${uid}/blocks/${peer}`), { at: FieldValue.serverTimestamp(), name });
   batch.delete(db.doc(`friends/${uid}/list/${peer}`));
   batch.delete(db.doc(`friends/${peer}/list/${uid}`));
   shared.docs.filter((d) => (d.data().members as string[]).includes(peer))
@@ -95,16 +99,45 @@ export const reportUser = onCall(callableOpts, async (req) => {
   const recent = await db.collection(`chats/${chatId}/messages`).orderBy("at", "desc").limit(30).get();
   const evidence = recent.docs.filter((d) => d.data().from === peer).map((d) => ({ id: d.id, ...d.data() }));
 
+  // Only reports from established accounts count towards automatic suspension,
+  // so a handful of fresh throwaway accounts cannot silence someone.
+  const reporter = (await db.doc(`private/${uid}`).get()).data();
+  const created = (reporter?.createdAt as Timestamp | undefined)?.toMillis() ?? Date.now();
+  const trusted = Date.now() - created >= TRUSTED_REPORTER_AGE_MS;
+  const messageId = typeof req.data?.messageId === "string" ? req.data.messageId.slice(0, 128) : null;
+
   await db.doc(`reports/${peer}_${uid}_${chatId}`).set({
-    reported: peer, reporter: uid, chatId, reason, note, evidence, status: "open", at: FieldValue.serverTimestamp(),
+    reported: peer, reporter: uid, chatId, messageId, reason, note, evidence, trusted, status: "open", at: FieldValue.serverTimestamp(),
   });
   await blockPair(uid, peer);
+  if (peer === BOT_UID) return { ok: true };
 
   const since = Timestamp.fromMillis(Date.now() - 86_400_000);
-  const count = (await db.collection("reports").where("reported", "==", peer).where("at", ">", since).count().get()).data().count;
-  const urgent = reason === "minor" || reason === "threat";
-  if (count >= AUTO_SUSPEND_REPORTS || (urgent && count >= 2)) {
+  const lastDay = await db.collection("reports").where("reported", "==", peer).where("trusted", "==", true).where("at", ">", since).limit(100).get();
+  const reporters = new Set(lastDay.docs.map((d) => d.data().reporter as string));
+  const urgentReporters = new Set(lastDay.docs.filter((d) => ["minor", "threat"].includes(d.data().reason)).map((d) => d.data().reporter as string));
+  if (reporters.size >= AUTO_SUSPEND_REPORTS || urgentReporters.size >= AUTO_SUSPEND_URGENT_REPORTS) {
     await db.doc(`private/${peer}`).set({ suspendedUntil: Timestamp.fromMillis(Date.now() + 86_400_000) }, { merge: true });
   }
+  return { ok: true };
+});
+
+/** Removes a block. Matching may pair the two again; old chats stay ended. */
+export const unblockUser = onCall(callableOpts, async (req) => {
+  const uid = await requireUser(req);
+  const peer = str(req.data?.uid, "المستخدم", 128);
+  await db.doc(`private/${uid}/blocks/${peer}`).delete();
+  return { ok: true };
+});
+
+/** Hides a chat from my inbox (and ends it, if random). It reappears if a new message arrives. */
+export const hideChat = onCall(callableOpts, async (req) => {
+  const uid = await requireUser(req);
+  const chatId = str(req.data?.chatId, "المحادثة");
+  const { data } = await sharedChat(uid, chatId);
+  await db.doc(`chats/${chatId}`).update({
+    hiddenFor: FieldValue.arrayUnion(uid),
+    ...(data.kind === "random" && data.status === "active" ? { status: "ended", endedBy: uid, endedAt: FieldValue.serverTimestamp() } : {}),
+  });
   return { ok: true };
 });

@@ -4,7 +4,8 @@
 
 ```
 ios/        تطبيق iOS (SwiftUI، iOS 17+). المشروع يتولد بـ XcodeGen من project.yml
-backend/    Cloud Functions + قواعد الأمان + اختبارات الأمان
+backend/    Cloud Functions + قواعد الأمان + اختبارات الأمان (13 اختبار)
+web/        صفحات الشروط والخصوصية والإرشادات (Firebase Hosting)
 brand/      الأيقونة (SVG و PNG 1024)
 ```
 
@@ -23,8 +24,12 @@ brand/      الأيقونة (SVG و PNG 1024)
    ./scripts/fetch-apple-certs.sh                    # شهادات Apple للتحقق من المشتريات
    firebase functions:secrets:set CLOUDFLARE_TURN_KEY_ID
    firebase functions:secrets:set CLOUDFLARE_TURN_API_TOKEN
-   firebase deploy
+   printf "APP_APPLE_ID=1234567890\nDEMO_BOT=on\n" > functions/.env   # رقم التطبيق من App Store Connect
+   firebase deploy        # الدوال + القواعد + صفحات الويب
    ```
+   - بـ Firebase Console ‹ Firestore ‹ TTL: فعّل سياسة TTL على مجموعة `usage` بالحقل `expireAt`.
+   - بـ Hosting اربط الدومين `soalef.app`، حتى تشتغل روابط الشروط والخصوصية.
+   - لحساب خدمة الدوال (Service Account) انطي صلاحية **Service Account Token Creator**. يحتاجها حتى يسوي روابط الصور السرية.
 3. **التطبيق** (يحتاج Mac):
    ```bash
    brew install xcodegen
@@ -47,6 +52,12 @@ brand/      الأيقونة (SVG و PNG 1024)
 - الاسترجاع (Refund) والإلغاء يوصلون من Apple مباشرة، والسيرفر يسحب المجوهرات أو الاشتراك.
 - App Check (App Attest) يمنع أي نسخة معدّلة أو سكربت من استدعاء السيرفر.
 - الملف الشخصي ما يتعرض بقائمة (get فقط)، فما أحد يگدر يسحب بيانات المستخدمين.
+- مشتريات بيئة التجربة (TestFlight) سقفها 200 مجوهرة لكل حساب.
+- الاسترجاع يسحب المجوهرات كاملة، حتى لو الرصيد يصير سالب.
+- الرسائل محدودة برسالة كل 0.6 ثانية بقواعد السيرفر، والرفع محدود بـ 60 ملف بالساعة.
+- كل صورة تنفحص **قبل** ما تنفتح للطرف الثاني، لأن القواعد تمنع القراءة لحد ما يخلص الفحص.
+- الوسائط تنقرأ عن طريق القواعد بكل مرة، وماكو روابط عامة دائمة.
+- الإيقاف التلقائي يحسب بس بلاغات الحسابات اللي عمرها أكثر من 24 ساعة، ومن أشخاص مختلفين.
 
 ## ضوابط Apple
 
@@ -55,16 +66,21 @@ brand/      الأيقونة (SVG و PNG 1024)
 | 1.2 محتوى المستخدمين: فلترة، إبلاغ، حظر، تواصل | فحص الصور (Vision)، فلترة الأسماء، إبلاغ وحظر بكل محادثة، إيقاف تلقائي، إيميل دعم |
 | موافقة على الشروط وعدم التسامح مع الإساءة | شاشة الملف (تفعيل إلزامي) وشاشة الترحيب |
 | 4.8 تسجيل الدخول بـ Apple | موجود، بجانب Google |
-| 5.1.1(v) حذف الحساب من داخل التطبيق | حسابي ‹ حذف الحساب نهائياً |
+| 5.1.1(v) حذف الحساب من داخل التطبيق | حسابي ‹ حذف الحساب نهائياً، حتى للحساب الموقوف. يلغي رمز Apple قبل الحذف |
+| 2.1 التطبيق كامل وقت المراجعة | «سوالف بوت» يرد إذا ماكو أحد متصل. اسمه واضح إنه بوت (`DEMO_BOT=on`) |
+| 2.5.4 الخلفية | بس `remote-notification` |
+| دردشة عشوائية (1.2) | الصور والصوت مقفولة بأول 10 رسائل، وكل صورة تنفحص قبل ما تنعرض |
 | 3.1.1 المشتريات عن طريق Apple فقط | StoreKit 2، وما كو أي دفع خارجي |
 | 3.1.2 شروط الاشتراك | نص التجديد والشروط والخصوصية بالمتجر، وزر الاسترجاع |
 | العمر | 18+ يتحقق منه السيرفر، وتصنيف App Store المطلوب **18+** |
 | الخصوصية | `PrivacyInfo.xcprivacy` وأوصاف الأذونات بالعربي |
 
-**ملاحظات للمراجعة (App Review Notes):** سوّ حسابين تجريبيين، واكتب إن الدردشة عشوائية بين بالغين، ومعها إبلاغ وحظر وفحص تلقائي للصور، وفريق يراجع البلاغات خلال 24 ساعة.
+**ملاحظات للمراجعة (App Review Notes)، انسخها:**
+> Soalef is an 18+ text-first anonymous chat. Tap «ابدأ سالفة»: if no other user is online, a clearly labelled demo bot («سوالف بوت 🤖») answers after ~12 seconds, so the full chat can be tested with one device. Photos and voice notes unlock after 10 messages in a random chat, and every image is checked automatically (Cloud Vision) before the other person can see it. Every chat has Report and Block in the ⋯ menu, a long-press on a message reports it, and reports are reviewed within 24 hours. Account deletion: حسابي › حذف الحساب نهائياً. Gems are consumables used only for match filters; Plus is an auto-renewable subscription.
 
 ## قبل الرفع، لازم تكمّلها أنت
 
-- صفحات `soalef.app/terms`، `privacy` و `guidelines` لازم تكون منشورة.
+- صفحات الشروط والخصوصية والإرشادات جاهزة بـ `web/`. تنشر ويه `firebase deploy`، وتحتاج تربط الدومين.
 - إيميل `support@soalef.app` لازم يشتغل.
-- لوحة مشرفين لمراجعة مجموعة `reports` (لهسه تتراجع من Firebase Console).
+- لوحة مشرفين لمراجعة مجموعة `reports` (لهسه تتراجع من Firebase Console). للحظر النهائي حط `bannedForever: true` بـ `private/{uid}`.
+- تصنيف العمر بـ App Store Connect: **18+**.

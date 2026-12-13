@@ -1,6 +1,7 @@
 import Foundation
 import StoreKit
 import Observation
+import FirebaseAuth
 
 /// StoreKit 2 purchases. The app never grants anything itself: it hands Apple's signed
 /// transaction to the server, which verifies it and credits the account. Only after the
@@ -14,7 +15,8 @@ final class StoreService {
     private(set) var plans: [Product] = []
     private(set) var busy = false
     var message: String?
-    private var accountToken: UUID?
+    /// appAccountToken binds a purchase to one account; cached per signed-in user only.
+    private var accountToken: (uid: String, token: UUID)?
     private var updates: Task<Void, Never>?
 
     init() {
@@ -33,10 +35,11 @@ final class StoreService {
     }
 
     private func token() async throws -> UUID {
-        if let accountToken { return accountToken }
+        guard let uid = Auth.auth().currentUser?.uid else { throw API.Failure(message: "سجّل دخولك أولاً") }
+        if let accountToken, accountToken.uid == uid { return accountToken.token }
         let r = try await API.call("getPurchaseToken")
         guard let s = r["token"] as? String, let id = UUID(uuidString: s) else { throw API.Failure(message: "تعذّر تجهيز الشراء") }
-        accountToken = id
+        accountToken = (uid, id)
         return id
     }
 
@@ -58,20 +61,28 @@ final class StoreService {
         busy = true
         defer { busy = false }
         try? await AppStore.sync()
-        for await result in Transaction.currentEntitlements { await handle(result) }
-        message = "تم استرجاع المشتريات"
+        var restored = 0, failed: String?
+        for await result in Transaction.currentEntitlements {
+            if let error = await handle(result) { failed = error } else { restored += 1 }
+        }
+        message = failed ?? (restored > 0 ? "تم استرجاع اشتراكك" : "ماكو مشتريات للاسترجاع")
     }
 
-    private func handle(_ result: VerificationResult<Transaction>, announce: Bool = false) async {
+    /// Returns an error message, or nil on success.
+    @discardableResult
+    private func handle(_ result: VerificationResult<Transaction>, announce: Bool = false) async -> String? {
         // Local verification first; the server verifies the JWS signature again independently.
-        guard case .verified(let transaction) = result else { return }
+        guard case .verified(let transaction) = result else { return "عملية الشراء غير صالحة" }
         do {
             try await API.call("verifyPurchase", ["signedTransaction": result.jwsRepresentation])
             await transaction.finish()
             if announce { message = Self.plusIDs.contains(transaction.productID) ? "أهلاً بك بـ Plus 👑" : "انضافت المجوهرات 💎" }
+            return nil
         } catch {
-            // Not finished: StoreKit will deliver it again and we retry.
-            if announce { message = (error as? API.Failure)?.message }
+            // Not finished: StoreKit delivers it again and we retry.
+            let text = (error as? API.Failure)?.message ?? "ما تمت عملية الشراء"
+            if announce { message = text }
+            return text
         }
     }
 }

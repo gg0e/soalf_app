@@ -43,11 +43,11 @@ struct ProfileSetupView: View {
                 }
 
                 Section {
-                    Toggle(isOn: $agreed) {
-                        Text("أوافق على [إرشادات المجتمع](\(Links.guidelines.absoluteString)) و[الشروط](\(Links.terms.absoluteString))، وأفهم إن أي إساءة تؤدي لحظر الحساب.")
-                            .font(.app(.footnote)).tint(Palette.accentText)
-                    }
-                    .tint(Palette.orange)
+                    Toggle("أوافق على الإرشادات والشروط", isOn: $agreed).tint(Palette.orange)
+                } footer: {
+                    // Links live outside the toggle so tapping them opens the page instead of switching it.
+                    Text("اقرأ [إرشادات المجتمع](\(Links.guidelines.absoluteString)) و[شروط الاستخدام](\(Links.terms.absoluteString)). ما نتسامح مع أي إساءة، وأي مخالفة تؤدي لحظر الحساب.")
+                        .tint(Palette.accentText)
                 }
             }
             .scrollContentBackground(.hidden)
