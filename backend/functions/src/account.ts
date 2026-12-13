@@ -2,6 +2,7 @@ import { onCall } from "firebase-functions/v2/https";
 import { defineSecret } from "firebase-functions/params";
 import { getAuth } from "firebase-admin/auth";
 import { getStorage } from "firebase-admin/storage";
+import { getMessaging } from "firebase-admin/messaging";
 import { callableOpts, db, fail, requireUser, str } from "./util";
 
 const TURN_KEY_ID = defineSecret("CLOUDFLARE_TURN_KEY_ID");
@@ -39,6 +40,14 @@ export const startCall = onCall({ ...callableOpts, secrets: [TURN_KEY_ID, TURN_A
   if (!(await db.doc(`friends/${uid}/list/${peer}`).get()).exists) fail("permission-denied", "المكالمات للأصدقاء فقط");
   const callRef = db.collection("calls").doc();
   await callRef.set({ caller: uid, callee: peer, members: [uid, peer], status: "ringing", at: new Date() });
+  const tokens = (await db.doc(`private/${peer}`).get()).data()?.fcmTokens as string[] | undefined;
+  const caller = (await db.doc(`profiles/${uid}`).get()).data()?.displayName ?? "صديق";
+  if (tokens?.length) {
+    await getMessaging().sendEachForMulticast({
+      tokens, notification: { title: "مكالمة واردة 📞", body: caller }, data: { callId: callRef.id },
+      apns: { payload: { aps: { sound: "default", "interruption-level": "time-sensitive" } } },
+    }).catch(() => undefined);
+  }
   const r = await fetch(`https://rtc.live.cloudflare.com/v1/turn/keys/${TURN_KEY_ID.value()}/credentials/generate`, {
     method: "POST",
     headers: { Authorization: `Bearer ${TURN_API_TOKEN.value()}`, "Content-Type": "application/json" },

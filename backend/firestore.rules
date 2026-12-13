@@ -9,8 +9,10 @@ service cloud.firestore {
     function chat(chatId) { return get(/databases/$(database)/documents/chats/$(chatId)).data; }
     function isMember(chatId) { return signedIn() && request.auth.uid in chat(chatId).members; }
 
+    // get only: nobody can list or search the user base.
     match /profiles/{uid} {
-      allow read: if signedIn();
+      allow get: if signedIn();
+      allow list: if false;
       allow write: if false;
     }
 
@@ -21,6 +23,11 @@ service cloud.firestore {
         allow read: if isMe(uid);
         allow write: if false;
       }
+    }
+
+    match /stats/{doc} {
+      allow get: if signedIn();
+      allow write: if false;
     }
 
     match /matchSignals/{uid} {

@@ -7,7 +7,7 @@
   },
   "scripts": {
     "build": "tsc -p .",
-    "test": "npm run build && node --test lib/__tests__/"
+    "test": "npm run build && node --test lib/__tests__/*.test.js"
   },
   "dependencies": {
     "@apple/app-store-server-library": "^1.5.0",

@@ -1,0 +1,6 @@
+ios/Soalef.xcodeproj/
+ios/Soalef/Resources/GoogleService-Info.plist
+ios/Soalef/Info.plist
+ios/Soalef/Soalef.entitlements
+DerivedData/
+.DS_Store

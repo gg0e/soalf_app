@@ -1,0 +1,131 @@
+{
+ "identifier": "SOALEF01",
+ "nonRenewingSubscriptions": [],
+ "products": [
+  {
+   "displayPrice": "0.99",
+   "familyShareable": false,
+   "internalID": "2195447389",
+   "localizations": [
+    {
+     "description": "١٠٠ مجوهرة",
+     "displayName": "١٠٠ مجوهرة",
+     "locale": "ar"
+    }
+   ],
+   "productID": "com.soalef.gems.100",
+   "referenceName": "Gems 100",
+   "type": "Consumable"
+  },
+  {
+   "displayPrice": "4.99",
+   "familyShareable": false,
+   "internalID": "2357090565",
+   "localizations": [
+    {
+     "description": "٥٥٠ مجوهرة",
+     "displayName": "٥٥٠ مجوهرة",
+     "locale": "ar"
+    }
+   ],
+   "productID": "com.soalef.gems.550",
+   "referenceName": "Gems 550",
+   "type": "Consumable"
+  },
+  {
+   "displayPrice": "9.99",
+   "familyShareable": false,
+   "internalID": "6526279063",
+   "localizations": [
+    {
+     "description": "١٢٠٠ مجوهرة",
+     "displayName": "١٢٠٠ مجوهرة",
+     "locale": "ar"
+    }
+   ],
+   "productID": "com.soalef.gems.1200",
+   "referenceName": "Gems 1200",
+   "type": "Consumable"
+  },
+  {
+   "displayPrice": "19.99",
+   "familyShareable": false,
+   "internalID": "2268407103",
+   "localizations": [
+    {
+     "description": "٣٠٠٠ مجوهرة",
+     "displayName": "٣٠٠٠ مجوهرة",
+     "locale": "ar"
+    }
+   ],
+   "productID": "com.soalef.gems.3000",
+   "referenceName": "Gems 3000",
+   "type": "Consumable"
+  }
+ ],
+ "settings": {
+  "_applicationInternalID": "6700000000",
+  "_developerTeamID": "",
+  "_failTransactionsEnabled": false,
+  "_locale": "ar",
+  "_storefront": "IRQ",
+  "_storeKitErrors": []
+ },
+ "subscriptionGroups": [
+  {
+   "id": "21500001",
+   "localizations": [],
+   "name": "Soalef Plus",
+   "subscriptions": [
+    {
+     "adHocOffers": [],
+     "codeOffers": [],
+     "displayPrice": "4.99",
+     "familyShareable": false,
+     "groupNumber": 1,
+     "internalID": "1557673102",
+     "introductoryOffer": null,
+     "localizations": [
+      {
+       "description": "فلاتر مجانية و٥٠٠ مجوهرة شهرياً",
+       "displayName": "Plus شهري",
+       "locale": "ar"
+      }
+     ],
+     "productID": "com.soalef.plus.monthly",
+     "recurringSubscriptionPeriod": "P1M",
+     "referenceName": "Plus شهري",
+     "subscriptionGroupID": "21500001",
+     "type": "RecurringSubscription",
+     "winbackOffers": []
+    },
+    {
+     "adHocOffers": [],
+     "codeOffers": [],
+     "displayPrice": "39.99",
+     "familyShareable": false,
+     "groupNumber": 2,
+     "internalID": "1374201307",
+     "introductoryOffer": null,
+     "localizations": [
+      {
+       "description": "فلاتر مجانية و٥٠٠ مجوهرة شهرياً",
+       "displayName": "Plus سنوي",
+       "locale": "ar"
+      }
+     ],
+     "productID": "com.soalef.plus.yearly",
+     "recurringSubscriptionPeriod": "P1Y",
+     "referenceName": "Plus سنوي",
+     "subscriptionGroupID": "21500001",
+     "type": "RecurringSubscription",
+     "winbackOffers": []
+    }
+   ]
+  }
+ ],
+ "version": {
+  "major": 4,
+  "minor": 0
+ }
+}

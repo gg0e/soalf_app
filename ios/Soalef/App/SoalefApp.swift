@@ -1,0 +1,69 @@
+import SwiftUI
+import FirebaseCore
+import FirebaseAppCheck
+import FirebaseMessaging
+import GoogleSignIn
+import UserNotifications
+
+final class AppCheckFactory: NSObject, AppCheckProviderFactory {
+    func createProvider(with app: FirebaseApp) -> AppCheckProvider? {
+        #if DEBUG
+        return AppCheckDebugProvider(app: app)
+        #else
+        // App Attest proves requests come from the genuine, unmodified app on a real device.
+        return AppAttestProvider(app: app)
+        #endif
+    }
+}
+
+final class AppDelegate: NSObject, UIApplicationDelegate, MessagingDelegate, UNUserNotificationCenterDelegate {
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        AppCheck.setAppCheckProviderFactory(AppCheckFactory())
+        FirebaseApp.configure()
+        Messaging.messaging().delegate = self
+        UNUserNotificationCenter.current().delegate = self
+        return true
+    }
+
+    func application(_ application: UIApplication, didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        Messaging.messaging().apnsToken = deviceToken
+    }
+
+    func messaging(_ messaging: Messaging, didReceiveRegistrationToken fcmToken: String?) {
+        guard let fcmToken else { return }
+        Task { try? await API.call("registerPushToken", ["token": fcmToken]) }
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        // Inside the app the chat list updates live; only show a banner for other chats.
+        [.banner, .sound]
+    }
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        if let chatId = response.notification.request.content.userInfo["chatId"] as? String {
+            await MainActor.run { Router.shared.openChat(chatId) }
+        }
+    }
+}
+
+@main
+struct SoalefApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+    @State private var session = Session()
+    @State private var store = StoreService()
+    @AppStorage("appearance") private var appearance: AppearanceMode = .system
+
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .environment(session)
+                .environment(store)
+                .environment(Router.shared)
+                .environment(\.layoutDirection, .rightToLeft)
+                .environment(\.locale, Locale(identifier: "ar"))
+                .preferredColorScheme(appearance.colorScheme)
+                .tint(Palette.orange)
+                .onOpenURL { GIDSignIn.sharedInstance.handle($0) }
+        }
+    }
+}

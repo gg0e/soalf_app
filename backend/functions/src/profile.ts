@@ -1,4 +1,5 @@
 import { onCall } from "firebase-functions/v2/https";
+import { onSchedule } from "firebase-functions/v2/scheduler";
 import { auth as authV1 } from "firebase-functions/v1";
 import { callableOpts, db, fail, FieldValue, moveGems, oneOf, requireUser, str, Timestamp } from "./util";
 import { cleanName, validateName } from "./names";
@@ -93,4 +94,11 @@ export const heartbeat = onCall(callableOpts, async (req) => {
   const uid = await requireUser(req);
   await db.doc(`profiles/${uid}`).update({ lastSeen: FieldValue.serverTimestamp() });
   return { ok: true };
+});
+
+/** Publishes the "online now" number so clients never need to list profiles. */
+export const updateOnlineCount = onSchedule({ schedule: "every 2 minutes", region: "europe-west1" }, async () => {
+  const since = Timestamp.fromMillis(Date.now() - 120_000);
+  const count = (await db.collection("profiles").where("lastSeen", ">", since).count().get()).data().count;
+  await db.doc("stats/online").set({ count, at: FieldValue.serverTimestamp() });
 });
