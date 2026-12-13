@@ -64,6 +64,19 @@ jobs:
           path: ios/Soalef-unsigned.ipa
           retention-days: 14
 
+      - name: Report compiler errors
+        if: failure()
+        working-directory: ios
+        run: |
+          # One annotation per chunk so errors are readable through the API without downloading artifacts.
+          grep -E "error:" build.log | sed -E 's|^.*/ios/||' | sort -u > errors.txt || true
+          [ -s errors.txt ] || tail -60 build.log > errors.txt
+          split -l 25 errors.txt chunk_
+          for f in chunk_*; do
+            msg=$(sed -e 's/%/%25/g' "$f" | awk '{printf "%s%%0A", $0}')
+            echo "::error title=Build errors ($f)::$msg"
+          done
+
       - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
