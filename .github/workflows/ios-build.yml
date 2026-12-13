@@ -24,9 +24,16 @@ jobs:
 
       - name: Firebase config (optional secret)
         env:
-          PLIST_B64: ${{ secrets.GOOGLE_SERVICE_INFO_PLIST }}
+          PLIST: ${{ secrets.GOOGLE_SERVICE_INFO_PLIST }}
         run: |
-          if [ -n "$PLIST_B64" ]; then echo "$PLIST_B64" | base64 --decode > ios/Soalef/GoogleService-Info.plist; echo "Firebase config added"; else echo "::warning::No GOOGLE_SERVICE_INFO_PLIST secret: the app builds but will close at launch."; fi
+          if [ -z "$PLIST" ]; then echo "::warning::No GOOGLE_SERVICE_INFO_PLIST secret: the app builds but closes at launch."; exit 0; fi
+          f=ios/Soalef/GoogleService-Info.plist
+          # The secret may hold the file's text as-is, or base64 of it.
+          if printf '%s' "$PLIST" | grep -q "<plist"; then printf '%s' "$PLIST" > $f; else printf '%s' "$PLIST" | base64 --decode > $f; fi
+          plutil -lint $f
+          # Google Sign-In needs the app's reversed client id as a URL scheme.
+          rev=$(/usr/libexec/PlistBuddy -c "Print :REVERSED_CLIENT_ID" $f 2>/dev/null || true)
+          if [ -n "$rev" ]; then sed -i '' "s|com.googleusercontent.apps.REPLACE_ME|$rev|" ios/project.yml; fi
 
       - name: Generate project
         working-directory: ios
