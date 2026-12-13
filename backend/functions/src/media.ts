@@ -1,5 +1,6 @@
 import { onCall } from "firebase-functions/v2/https";
 import { onObjectFinalized } from "firebase-functions/v2/storage";
+import { onSchedule } from "firebase-functions/v2/scheduler";
 import { onDocumentCreated } from "firebase-functions/v2/firestore";
 import { logger } from "firebase-functions/v2";
 import { getStorage } from "firebase-admin/storage";
@@ -8,6 +9,7 @@ import { ImageAnnotatorClient } from "@google-cloud/vision";
 import { callableOpts, db, fail, FieldValue, requireUser, str, Timestamp } from "./util";
 import { BOT_UID, PUSH_THROTTLE_MS, SECRET_MEDIA_URL_TTL_MS, UPLOADS_PER_HOUR } from "./config";
 import { botReply } from "./bot";
+import { textViolation } from "./textFilter";
 
 /**
  * One-time ("secret") media: Storage rules deny reading it directly. The receiver asks
@@ -56,7 +58,8 @@ async function settle(chatId: string, messageId: string): Promise<void> {
   const report = await db.runTransaction(async (tx) => {
     const [msg, check] = await Promise.all([tx.get(msgRef), tx.get(checkRef)]);
     const m = msg.data(); const c = check.data();
-    if (!m || !c || m.moderated || m.flagged) return null;
+    if (!m || !c || c.settled || m.moderated || m.flagged) return null;
+    tx.update(checkRef, { settled: true });
     if (c.safe && m.media?.path === c.path) { tx.update(msgRef, { moderated: true }); return null; }
     tx.update(msgRef, { flagged: true, media: FieldValue.delete() });
     return c.reason === "content" ? (m.from as string) : null;
@@ -90,13 +93,22 @@ export const moderateUpload = onObjectFinalized({ region: "europe-west1", retry:
   if (uploads > UPLOADS_PER_HOUR) {
     safe = false; reason = "rate";
   } else if (contentType?.startsWith("image/")) {
-    const [result] = await vision.safeSearchDetection(`gs://${bucket}/${name}`); // throws -> retried
-    const s = result.safeSearchAnnotation;
-    if (!s) throw new Error("no safe search result");
-    if (BAD.has(String(s.adult)) || BAD.has(String(s.violence)) || BAD.has(String(s.racy))) { safe = false; reason = "content"; }
+    try {
+      const [result] = await vision.safeSearchDetection(`gs://${bucket}/${name}`);
+      const s = result.safeSearchAnnotation;
+      if (!s) throw new Error("no safe search result");
+      if (BAD.has(String(s.adult)) || BAD.has(String(s.violence)) || BAD.has(String(s.racy))) { safe = false; reason = "content"; }
+    } catch (e) {
+      // Retry for up to an hour; after that fail closed (the photo is never shown unchecked).
+      if (Date.now() - Date.parse(event.time) < 3_600_000) throw e;
+      logger.error("moderation gave up", { name, error: String(e) });
+      safe = false; reason = "error";
+    }
   }
   if (!safe) await file.delete({ ignoreNotFound: true });
-  await db.doc(`mediaChecks/${chatId}_${messageId}`).set({ safe, reason, path: name, at: FieldValue.serverTimestamp() });
+  await db.doc(`mediaChecks/${chatId}_${messageId}`).set({
+    safe, reason, path: name, chatId, uploader, settled: false, at: FieldValue.serverTimestamp(),
+  });
   await settle(chatId, messageId);
 });
 
@@ -106,12 +118,15 @@ export const onMessageCreated = onDocumentCreated({ document: "chats/{chatId}/me
   if (!m) return;
   const { chatId, messageId } = event.params;
   if (m.media) await settle(chatId, messageId);
+  // Text filter: sexual words, phone numbers, links and handles are hidden for the receiver.
+  const violation = m.type === "text" && m.from !== BOT_UID ? textViolation(String(m.text ?? "")) : null;
+  if (violation) await event.data!.ref.update({ flagged: true, flagReason: violation });
 
   const chatRef = db.doc(`chats/${chatId}`);
   const chat = (await chatRef.get()).data();
   if (!chat) return;
   const peer = (chat.members as string[]).find((x) => x !== m.from)!;
-  const preview = m.type === "text" ? String(m.text).slice(0, 80)
+  const preview = violation ? "رسالة محذوفة" : m.type === "text" ? String(m.text).slice(0, 80)
     : m.type === "voice" ? "رسالة صوتية" : m.media?.secret ? "صورة سرية" : "صورة";
   const lastPush = (chat.lastPushAt?.[peer] as Timestamp | undefined)?.toMillis() ?? 0;
   const push = peer !== BOT_UID && Date.now() - lastPush > PUSH_THROTTLE_MS;
@@ -119,6 +134,7 @@ export const onMessageCreated = onDocumentCreated({ document: "chats/{chatId}/me
     lastMessage: { from: m.from, preview, type: m.type },
     lastMessageAt: FieldValue.serverTimestamp(),
     msgCount: FieldValue.increment(1),
+    [`counts.${m.from}`]: FieldValue.increment(1),
     hiddenFor: [],
     [`unread.${peer}`]: FieldValue.increment(1),
     ...(push ? { [`lastPushAt.${peer}`]: FieldValue.serverTimestamp() } : {}),
@@ -151,6 +167,28 @@ export const registerPushToken = onCall(callableOpts, async (req) => {
   const next = [...tokens.filter((t) => t !== token), token].slice(-5);
   await ref.set({ fcmTokens: next }, { merge: true });
   return { ok: true };
+});
+
+/** Detaches this device from the account before sign-out, so the next user gets no old notifications. */
+export const unregisterPushToken = onCall(callableOpts, async (req) => {
+  const uid = req.auth?.uid;
+  if (!uid) return { ok: true };
+  const token = str(req.data?.token, "token", 4096);
+  await db.doc(`private/${uid}`).update({ fcmTokens: FieldValue.arrayRemove(token) }).catch(() => undefined);
+  return { ok: true };
+});
+
+/** Deletes uploads whose message was never sent (abandoned or abusive uploads). */
+export const sweepOrphanMedia = onSchedule({ schedule: "every 60 minutes", region: "europe-west1" }, async () => {
+  const old = await db.collection("mediaChecks").where("settled", "==", false)
+    .where("at", "<", Timestamp.fromMillis(Date.now() - 3_600_000)).limit(300).get();
+  for (const d of old.docs) {
+    const c = d.data();
+    const [, chatId, messageId] = String(c.path).split("/");
+    if ((await db.doc(`chats/${chatId}/messages/${messageId}`).get()).exists) { await settle(chatId, messageId); continue; }
+    await getStorage().bucket().file(c.path).delete({ ignoreNotFound: true });
+    await d.ref.delete();
+  }
 });
 
 export const markRead = onCall(callableOpts, async (req) => {

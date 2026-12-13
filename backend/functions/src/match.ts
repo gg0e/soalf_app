@@ -37,7 +37,7 @@ async function excludedPair(a: string, b: string): Promise<boolean> {
 
 function newChat(tx: FirebaseFirestore.Transaction, id: string, a: string, b: string) {
   tx.set(db.doc(`chats/${id}`), {
-    members: [a, b], kind: "random", status: "active", msgCount: 0,
+    members: [a, b], kind: "random", status: "active", msgCount: 0, counts: { [a]: 0, [b]: 0 },
     startedAt: FieldValue.serverTimestamp(), lastMessageAt: FieldValue.serverTimestamp(),
     lastMessage: null, unread: { [a]: 0, [b]: 0 },
   });
@@ -54,10 +54,17 @@ export const findMatch = onCall(callableOpts, async (req) => {
   const wantGender = oneOf(req.data?.gender ?? "any", GENDER_FILTERS, "الفلتر");
   const wantCountry = req.data?.country === undefined || req.data.country === "any"
     ? "any" : oneOf(req.data.country, COUNTRIES, "الدولة");
+  // poll = a repeat call of the same search (the first call of a search sends poll: false).
+  const polling = req.data?.poll === true;
 
-  const [profileSnap, privSnap, queued] = await Promise.all([
-    db.doc(`profiles/${uid}`).get(), db.doc(`private/${uid}`).get(), db.doc(`queue/${uid}`).get(),
+  const myRef = db.doc(`queue/${uid}`);
+  const signalRef = db.doc(`matchSignals/${uid}`);
+  const [profileSnap, privSnap, queued, signal] = await Promise.all([
+    db.doc(`profiles/${uid}`).get(), db.doc(`private/${uid}`).get(), myRef.get(), signalRef.get(),
   ]);
+  // While polling, a chat in my signal means someone matched me during this search.
+  if (polling && signal.data()?.chatId) return { status: "matched", chatId: signal.data()!.chatId };
+
   const me = profileSnap.data();
   if (!me) fail("failed-precondition", "أكمل ملفك الشخصي أولاً");
   const plus = isPlus(privSnap.data());
@@ -68,17 +75,32 @@ export const findMatch = onCall(callableOpts, async (req) => {
   }
 
   const now = Timestamp.now();
-  const prev = queued.data() as QueueEntry | undefined;
-  const sameSearch = prev && prev.wantGender === wantGender && prev.wantCountry === wantCountry
-    && prev.at.toMillis() > Date.now() - QUEUE_TTL_MS;
+  const prev = polling ? (queued.data() as QueueEntry | undefined) : undefined;
   const mine: QueueEntry = {
     uid, gender: me.gender, country: me.country, wantGender, wantCountry, paid, at: now,
-    since: sameSearch ? prev!.since : now,
+    since: prev?.since ?? now,
   };
 
-  // Candidates: oldest first, fresh only. Compatibility is checked both ways.
-  const fresh = Timestamp.fromMillis(Date.now() - QUEUE_TTL_MS);
-  const waiting = await db.collection("queue").where("at", ">", fresh).orderBy("at").limit(50).get();
+  /** Inside a transaction: true when someone matched me since this search started. */
+  const takenIn = async (tx: FirebaseFirestore.Transaction) => {
+    if (!polling) return false;
+    const sig = await tx.get(signalRef);
+    return !!sig.data()?.chatId;
+  };
+  const taken = async () => {
+    const id = (await signalRef.get()).data()?.chatId as string | undefined;
+    return id ? { status: "matched", chatId: id } : { status: "waiting" };
+  };
+
+  // Candidates, filtered by what I want. The first call scans the queue; later polls only
+  // look at people who arrived since my previous poll (they may have missed me), so the
+  // cost per poll stays small however many people are waiting.
+  const from = prev ? Math.max(prev.at.toMillis() - 3_000, Date.now() - QUEUE_TTL_MS) : Date.now() - QUEUE_TTL_MS;
+  let q: FirebaseFirestore.Query = db.collection("queue");
+  if (wantGender !== "any") q = q.where("gender", "==", wantGender);
+  if (wantCountry !== "any") q = q.where("country", "==", wantCountry);
+  const waiting = await q.where("at", ">", Timestamp.fromMillis(from)).orderBy("at").limit(prev ? 15 : 30).get();
+
   for (const doc of waiting.docs) {
     const other = doc.data() as QueueEntry;
     if (other.uid === uid) continue;
@@ -88,7 +110,8 @@ export const findMatch = onCall(callableOpts, async (req) => {
     const chatId = await db.runTransaction(async (tx) => {
       const otherRef = db.doc(`queue/${other.uid}`);
       const [otherQ, otherWallet] = await Promise.all([tx.get(otherRef), tx.get(db.doc(`private/${other.uid}`))]);
-      if (!otherQ.exists) return null; // taken by someone else meanwhile
+      if (await takenIn(tx)) return "taken"; // I was matched by someone else meanwhile
+      if (!otherQ.exists) return null; // they were taken by someone else meanwhile
       // The waiting user ran out of gems since queueing: drop them, not this caller.
       if (other.paid && ((otherWallet.data()?.gems as number) ?? 0) < FILTER_MATCH_COST) {
         tx.delete(otherRef);
@@ -101,7 +124,7 @@ export const findMatch = onCall(callableOpts, async (req) => {
       if (other.paid) ops.push({ uid: other.uid, delta: -FILTER_MATCH_COST, reason: "match_filter", ref: `match_${id}_${other.uid}` });
       await moveGemsMany(tx, ops);
       tx.delete(otherRef);
-      tx.delete(db.doc(`queue/${uid}`));
+      tx.delete(myRef);
       newChat(tx, id, uid, other.uid);
       for (const [a, b] of [[uid, other.uid], [other.uid, uid]]) {
         tx.set(db.doc(`private/${a}/recent/${b}`), { at: FieldValue.serverTimestamp() });
@@ -109,6 +132,7 @@ export const findMatch = onCall(callableOpts, async (req) => {
       }
       return id;
     });
+    if (chatId === "taken") return taken();
     if (chatId) return { status: "matched", chatId };
   }
 
@@ -117,20 +141,26 @@ export const findMatch = onCall(callableOpts, async (req) => {
       && !(await db.doc(`private/${uid}/blocks/${BOT_UID}`).get()).exists) {
     await ensureBotProfile();
     const id = `${chatIdFor(uid, BOT_UID)}_${Date.now()}`;
-    await db.runTransaction(async (tx) => {
-      tx.delete(db.doc(`queue/${uid}`));
+    const wasTaken = await db.runTransaction(async (tx) => {
+      if (await takenIn(tx)) return true;
+      tx.delete(myRef);
       newChat(tx, id, uid, BOT_UID);
-      tx.set(db.doc(`matchSignals/${uid}`), { chatId: id, peer: BOT_UID, at: FieldValue.serverTimestamp() });
+      tx.set(signalRef, { chatId: id, peer: BOT_UID, at: FieldValue.serverTimestamp() });
+      return false;
     });
+    if (wasTaken) return taken();
     await botGreeting(id);
     return { status: "matched", chatId: id };
   }
 
-  await db.doc(`queue/${uid}`).set(mine);
-  if (!sameSearch) {
-    await db.doc(`matchSignals/${uid}`).set({ chatId: null, searching: true, at: FieldValue.serverTimestamp() });
-  }
-  return { status: "waiting" };
+  // (Re-)enter the queue atomically: never re-add someone who was just matched.
+  const wasTaken = await db.runTransaction(async (tx) => {
+    if (await takenIn(tx)) return true;
+    tx.set(myRef, mine);
+    if (!polling) tx.set(signalRef, { chatId: null, searching: true, at: FieldValue.serverTimestamp() });
+    return false;
+  });
+  return wasTaken ? taken() : { status: "waiting" };
 });
 
 export const cancelMatch = onCall(callableOpts, async (req) => {

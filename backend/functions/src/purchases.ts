@@ -84,7 +84,10 @@ async function applyTransaction(uid: string, t: JWSTransactionDecodedPayload) {
     } else if (PLUS_PRODUCTS[productId]) {
       const expires = t.expiresDate ? Timestamp.fromMillis(t.expiresDate) : null;
       if (!expires || expires.toMillis() < Date.now()) fail("failed-precondition", "الاشتراك منتهي");
-      tx.set(db.doc(`private/${uid}`), { plusUntil: expires, plusProduct: productId, plusOriginalTx: t.originalTransactionId }, { merge: true });
+      tx.set(db.doc(`private/${uid}`), {
+        plusUntil: expires, plusProduct: productId, plusOriginalTx: t.originalTransactionId,
+        plusSandbox: t.environment === Environment.SANDBOX,
+      }, { merge: true });
       tx.update(db.doc(`profiles/${uid}`), { plus: true });
     } else {
       fail("invalid-argument", "منتج غير معروف");
@@ -120,9 +123,13 @@ export const claimPlusGems = onCall(callableOpts, async (req) => {
     const last = (p!.plusClaimedAt as Timestamp | undefined)?.toMillis() ?? 0;
     if (Date.now() - last < 30 * 86_400_000) fail("resource-exhausted", "استلمت مجوهرات هذا الشهر");
     const period = Math.floor(Date.now() / (30 * 86_400_000));
-    const gems = PLUS_PRODUCTS[p!.plusProduct as string]?.monthlyGems ?? 500;
+    let gems = PLUS_PRODUCTS[p!.plusProduct as string]?.monthlyGems ?? 500;
+    // A free sandbox (TestFlight) subscription shares the sandbox gem cap.
+    const used = (p!.sandboxGems as number) ?? 0;
+    if (p!.plusSandbox) gems = Math.max(0, Math.min(gems, SANDBOX_GEM_CAP - used));
+    if (gems <= 0) fail("failed-precondition", "اشتراك تجريبي: وصلت حد المجوهرات التجريبية");
     await moveGems(tx, uid, gems, "plus_monthly", `plus_${period}`);
-    tx.set(ref, { plusClaimedAt: FieldValue.serverTimestamp() }, { merge: true });
+    tx.set(ref, { plusClaimedAt: FieldValue.serverTimestamp(), ...(p!.plusSandbox ? { sandboxGems: used + gems } : {}) }, { merge: true });
     return { granted: gems };
   });
 });
@@ -165,23 +172,44 @@ export const appStoreNotifications = onRequest({ region: "europe-west1" }, async
         });
       }
     } else {
-      await setPlus(uid, null);
+      await setPlus(uid, null, t);
     }
   } else if (type === NotificationTypeV2.DID_RENEW || type === NotificationTypeV2.SUBSCRIBED) {
-    if (t.expiresDate) await setPlus(uid, Timestamp.fromMillis(t.expiresDate), t.productId);
+    if (t.expiresDate) await setPlus(uid, Timestamp.fromMillis(t.expiresDate), t);
     await db.doc(`transactions/${t.transactionId}`).set(
       { uid, productId: t.productId, originalTransactionId: t.originalTransactionId ?? null, at: FieldValue.serverTimestamp() },
       { merge: true },
     );
   } else if (type === NotificationTypeV2.EXPIRED || type === NotificationTypeV2.GRACE_PERIOD_EXPIRED) {
-    await setPlus(uid, null);
+    await setPlus(uid, null, t);
   }
   res.status(200).end();
 });
 
-async function setPlus(uid: string, until: Timestamp | null, productId?: string) {
-  const batch = db.batch();
-  batch.set(db.doc(`private/${uid}`), { plusUntil: until, ...(productId ? { plusProduct: productId } : {}) }, { merge: true });
-  batch.update(db.doc(`profiles/${uid}`), { plus: !!until && until.toMillis() > Date.now() });
-  await batch.commit();
+/**
+ * Applies a subscription change from a server notification. Notifications can arrive late or
+ * out of order, so an expiry or refund only removes Plus if it concerns the period we hold, and
+ * a renewal only ever extends it. Deleted accounts are ignored (and acknowledged).
+ */
+async function setPlus(uid: string, until: Timestamp | null, t: JWSTransactionDecodedPayload) {
+  const privRef = db.doc(`private/${uid}`);
+  await db.runTransaction(async (tx) => {
+    const [priv, profile] = await Promise.all([tx.get(privRef), tx.get(db.doc(`profiles/${uid}`))]);
+    if (!priv.exists) return;
+    const current = (priv.data()!.plusUntil as Timestamp | null | undefined)?.toMillis() ?? 0;
+    let next: Timestamp | null;
+    if (until) {
+      if (until.toMillis() <= current) return; // older renewal: keep the later expiry
+      next = until;
+    } else {
+      const ends = t.expiresDate ?? Date.now();
+      if (current > ends + 60_000) return; // a newer period is active
+      next = null;
+    }
+    tx.set(privRef, {
+      plusUntil: next,
+      ...(until && t.productId ? { plusProduct: t.productId, plusSandbox: t.environment === Environment.SANDBOX } : {}),
+    }, { merge: true });
+    if (profile.exists) tx.update(profile.ref, { plus: !!next && next.toMillis() > Date.now() });
+  });
 }

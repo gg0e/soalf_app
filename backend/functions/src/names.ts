@@ -10,13 +10,14 @@ const BLOCKED = [
 
 const ARABIC = /[؀-ۿ]/;
 const LATIN = /[A-Za-z]/;
-const ALLOWED = /^[ء-ي٠-٩A-Za-z0-9 _.]+$/;
+// Arabic letters plus the ones Iraqi/Kurdish/Persian names use: گ چ پ ڤ ک ی ژ ە.
+const ALLOWED = /^[ء-يگچپڤکیژە٠-٩A-Za-z0-9 _.]+$/;
 
 export function normalise(s: string): string {
   return s
     .toLowerCase()
     .replace(/[ً-ٰٟـ]/g, "") // tashkeel + tatweel
-    .replace(/[إأآا]/g, "ا").replace(/ى/g, "ي").replace(/ة/g, "ه").replace(/ؤ/g, "و").replace(/ئ/g, "ي")
+    .replace(/[إأآا]/g, "ا").replace(/[ىی]/g, "ي").replace(/[کگ]/g, "ك").replace(/چ/g, "ج").replace(/پ/g, "ب").replace(/ڤ/g, "ف").replace(/ژ/g, "ز").replace(/ە/g, "ه").replace(/ة/g, "ه").replace(/ؤ/g, "و").replace(/ئ/g, "ي")
     .replace(/[0@]/g, "o").replace(/1/g, "i").replace(/3/g, "e").replace(/\$/g, "s")
     .replace(/[\s_.\-]+/g, "");
 }

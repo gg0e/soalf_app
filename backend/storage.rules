@@ -9,7 +9,9 @@ service firebase.storage {
       // Upload once, before the message exists, by a member of an active chat whose media is unlocked.
       allow create: if member(chatId)
         && chatDoc(chatId).status == 'active'
-        && (chatDoc(chatId).kind == 'friend' || chatDoc(chatId).get('msgCount', 0) >= 10)
+        && (chatDoc(chatId).kind == 'friend'
+            || (chatDoc(chatId).get('counts', {}).get(chatDoc(chatId).members[0], 0) >= 5
+                && chatDoc(chatId).get('counts', {}).get(chatDoc(chatId).members[1], 0) >= 5))
         && !firestore.exists(msgPath(chatId, messageId))
         && request.resource.metadata.secret in ['true', 'false']
         && request.resource.metadata.uploader == request.auth.uid

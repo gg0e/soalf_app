@@ -38,9 +38,11 @@ final class MatchModel {
         searchStarted = .now
         searchTask?.cancel()
         searchTask = Task {
+            var poll = false
             while !Task.isCancelled, state == .searching {
                 do {
-                    let r = try await API.call("findMatch", ["gender": gender, "country": country])
+                    let r = try await API.call("findMatch", ["gender": gender, "country": country, "poll": poll])
+                    poll = true
                     if r["status"] as? String == "matched", let id = r["chatId"] as? String { found(id); return }
                 } catch {
                     if !Task.isCancelled { stopSearch(); self.error = error.localizedDescription }

@@ -47,8 +47,8 @@ export const SECRET_MEDIA_URL_TTL_MS = 30_000;
 
 export const MAX_TEXT_LENGTH = 2000;
 
-/** Random chats unlock photos and voice notes after this many messages. */
-export const MEDIA_UNLOCK_MESSAGES = 10;
+/** Random chats unlock photos and voice notes after each person sent this many messages. */
+export const MEDIA_UNLOCK_PER_MEMBER = 5;
 /** Uploads allowed per user per hour; more are deleted. */
 export const UPLOADS_PER_HOUR = 60;
 /** Minimum gap between push notifications for the same chat and recipient. */

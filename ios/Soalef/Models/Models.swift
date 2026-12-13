@@ -50,14 +50,20 @@ struct Chat: Codable, Identifiable, Equatable {
     var readAt: [String: Timestamp]?
     var typing: [String: Timestamp]?
     var msgCount: Int?
+    var counts: [String: Int]?
     var hiddenFor: [String]?
 
-    static let mediaUnlockCount = 10
+    /// Messages each person must send before photos and voice notes open (server-enforced).
+    static let mediaUnlockCount = 5
 
     func peer(of me: String) -> String { members.first { $0 != me } ?? me }
     var isActive: Bool { status == "active" }
     /// Photos and voice notes open in random chats after a real conversation (server-enforced).
-    var mediaUnlocked: Bool { kind == "friend" || (msgCount ?? 0) >= Self.mediaUnlockCount }
+    var mediaUnlocked: Bool {
+        kind == "friend" || members.allSatisfy { (counts?[$0] ?? 0) >= Self.mediaUnlockCount }
+    }
+    /// How many more messages `uid` must send before media opens.
+    func messagesToUnlock(_ uid: String) -> Int { max(0, Self.mediaUnlockCount - (counts?[uid] ?? 0)) }
     func isHidden(for me: String) -> Bool { hiddenFor?.contains(me) == true }
     func isTyping(_ uid: String, now: Date = .now) -> Bool {
         guard let t = typing?[uid]?.dateValue() else { return false }
@@ -82,6 +88,7 @@ struct Message: Codable, Identifiable, Equatable {
     @ServerTimestamp var at: Timestamp?
     var viewedAt: Timestamp?
     var flagged: Bool?
+    var flagReason: String?
     var moderated: Bool?
 }
 

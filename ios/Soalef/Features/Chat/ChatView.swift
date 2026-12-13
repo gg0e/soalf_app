@@ -224,8 +224,9 @@ private struct ChatScreen: View {
                     Button { sendSecret = false; showPicker = true } label: { Label("صورة", systemImage: "photo") }
                     Button { sendSecret = true; showPicker = true } label: { Label("صورة سرية (تنشاف مرة وحدة)", systemImage: "eye.slash") }
                 } else {
-                    let left = Chat.mediaUnlockCount - (model.chat?.msgCount ?? 0)
-                    Text("الصور والصوت تنفتح بعد \(left) رسائل")
+                    let mine = model.chat?.messagesToUnlock(model.me) ?? Chat.mediaUnlockCount
+                    let theirs = model.peerId.flatMap { model.chat?.messagesToUnlock($0) } ?? Chat.mediaUnlockCount
+                    Text(mine > 0 ? "الصور والصوت تنفتح بعد ما ترسل \(mine) رسائل بعد" : "تنفتح الصور لما الطرف الثاني يرسل \(theirs) رسائل بعد")
                 }
             } label: {
                 Image(systemName: unlocked ? "plus" : "lock.fill").font(.system(size: unlocked ? 20 : 16, weight: .semibold))
@@ -259,7 +260,7 @@ private struct ChatScreen: View {
                     } else if unlocked {
                         Task { await recorder.start() }
                     } else {
-                        model.notice = "الرسائل الصوتية تنفتح بعد \(Chat.mediaUnlockCount) رسائل"
+                        model.notice = "الرسائل الصوتية تنفتح بعد ما كل واحد منكم يرسل \(Chat.mediaUnlockCount) رسائل"
                     }
                 } label: {
                     Image(systemName: recorder.isRecording ? "arrow.up" : "mic.fill")

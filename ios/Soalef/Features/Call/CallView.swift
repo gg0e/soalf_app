@@ -120,6 +120,7 @@ final class CallModel: NSObject {
     }
 
     private var answerApplied = false
+    private var candidateCount = 0
 
     private func addRemote(_ candidate: RTCIceCandidate) {
         guard let pc, pc.remoteDescription != nil else { pendingCandidates.append(candidate); return }
@@ -162,7 +163,11 @@ final class CallModel: NSObject {
 extension CallModel: RTCPeerConnectionDelegate {
     nonisolated func peerConnection(_ pc: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
         Task { @MainActor in
-            try? await self.callRef?.collection("candidates").addDocument(data: [
+            // Ids are "<uid>_<n>": the rules allow at most 100 per person per call.
+            guard self.candidateCount < 100 else { return }
+            let id = "\(self.me)_\(self.candidateCount)"
+            self.candidateCount += 1
+            try? await self.callRef?.collection("candidates").document(id).setData([
                 "from": self.me, "candidate": candidate.sdp, "sdpMid": candidate.sdpMid ?? "", "sdpMLineIndex": Int(candidate.sdpMLineIndex),
             ])
         }
@@ -247,20 +252,35 @@ struct CallView: View {
 @MainActor @Observable
 final class IncomingCalls {
     struct Ring: Identifiable { let id: String; let caller: String }
-    var ring: Ring?
+    var ring: Ring? { didSet { if ring == nil { pickNext() } } }
     private var listener: ListenerRegistration?
+    private var uid = ""
+    private var latest: [QueryDocumentSnapshot] = []
+    private var handled: Set<String> = []
     func start(uid: String) {
         guard listener == nil else { return }
         listener = Firestore.firestore().collection("calls")
             .whereField("members", arrayContains: uid).whereField("status", isEqualTo: "ringing")
             .addSnapshotListener { [weak self] snap, _ in
-                guard let self, self.ring == nil else { return }
-                let fresh = Date.now.addingTimeInterval(-45)
-                let doc = snap?.documents.first {
-                    ($0.data()["callee"] as? String) == uid && (($0.data()["at"] as? Timestamp)?.dateValue() ?? .distantPast) > fresh
-                }
-                if let doc { self.ring = Ring(id: doc.documentID, caller: doc.data()["caller"] as? String ?? "") }
+                guard let self else { return }
+                self.latest = snap?.documents ?? []
+                self.pickNext()
             }
+        self.uid = uid
+    }
+
+    /// Shows the next fresh ringing call, also after the previous one was closed.
+    private func pickNext() {
+        guard ring == nil else { return }
+        let fresh = Date.now.addingTimeInterval(-45)
+        let doc = latest.first {
+            !handled.contains($0.documentID) && ($0.data()["callee"] as? String) == uid
+                && (($0.data()["at"] as? Timestamp)?.dateValue() ?? .distantPast) > fresh
+        }
+        if let doc {
+            handled.insert(doc.documentID)
+            ring = Ring(id: doc.documentID, caller: doc.data()["caller"] as? String ?? "")
+        }
     }
 }
 

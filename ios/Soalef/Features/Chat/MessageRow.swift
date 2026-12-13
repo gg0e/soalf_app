@@ -34,7 +34,7 @@ struct MessageRow: View {
 
     @ViewBuilder private var content: some View {
         if message.flagged == true {
-            bubble { Label("انحذف لمخالفته الشروط", systemImage: "nosign").font(.app(.subheadline)).foregroundStyle(mine ? Palette.onAccent : Palette.secondary) }
+            bubble { Label(flaggedText, systemImage: "nosign").font(.app(.subheadline)).foregroundStyle(mine ? Palette.onAccent : Palette.secondary) }
         } else {
             switch message.type {
             case "text":
@@ -50,6 +50,13 @@ struct MessageRow: View {
             default:
                 bubble { Text("رسالة غير مدعومة، حدّث التطبيق").font(.app(.subheadline)) }
             }
+        }
+    }
+
+    private var flaggedText: String {
+        switch message.flagReason {
+        case "phone", "link", "handle": mine ? "انخفت: ممنوع أرقام أو روابط أو حسابات" : "انخفت رسالة فيها معلومات تواصل"
+        default: "انحذفت لمخالفتها الإرشادات"
         }
     }
 

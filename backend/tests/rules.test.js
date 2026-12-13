@@ -20,8 +20,8 @@ beforeEach(async () => {
     const db = ctx.firestore();
     await setDoc(doc(db, "private/alice"), { gems: 30, onboarded: true });
     await setDoc(doc(db, "profiles/alice"), { displayName: "alice" });
-    await setDoc(doc(db, "chats/c1"), { members: ["alice", "bob"], status: "active", kind: "random", msgCount: 12 });
-    await setDoc(doc(db, "chats/c3"), { members: ["alice", "bob"], status: "active", kind: "random", msgCount: 2 });
+    await setDoc(doc(db, "chats/c1"), { members: ["alice", "bob"], status: "active", kind: "random", msgCount: 12, counts: { alice: 6, bob: 6 } });
+    await setDoc(doc(db, "chats/c3"), { members: ["alice", "bob"], status: "active", kind: "random", msgCount: 12, counts: { alice: 12, bob: 0 } });
     await setDoc(doc(db, "chats/c2"), { members: ["alice", "bob"], status: "ended", kind: "random" });
     await setDoc(doc(db, "calls/k1"), { members: ["alice", "bob"], caller: "alice", callee: "bob", status: "ringing" });
   });
@@ -31,8 +31,9 @@ const as = (uid) => env.authenticatedContext(uid).firestore();
 const send = (db, uid, path, data, id) => {
   const b = writeBatch(db);
   const c = collection(db, path);
-  b.set(id ? doc(c, id) : doc(c), data);
-  b.set(doc(db, `rate/${uid}`), { lastAt: serverTimestamp() });
+  const ref = id ? doc(c, id) : doc(c);
+  b.set(ref, data);
+  b.set(doc(db, `rate/${uid}`), { lastAt: serverTimestamp(), lastMsg: ref.id });
   return b.commit();
 };
 const addDoc = (c, data) => send(c.firestore, data.from === "bob" ? "alice" : data.from, c.path, data);
@@ -83,7 +84,24 @@ test("messages need the rate marker and are throttled", async () => {
   await assertFails(setDoc(doc(collection(db, "chats/c1/messages")), { from: "alice", type: "text", text: "no marker", at: serverTimestamp() }));
   await assertSucceeds(send(db, "alice", "chats/c1/messages", { from: "alice", type: "text", text: "1", at: serverTimestamp() }));
   await assertFails(send(db, "alice", "chats/c1/messages", { from: "alice", type: "text", text: "2", at: serverTimestamp() }));
-  await assertFails(setDoc(doc(db, "rate/bob"), { lastAt: serverTimestamp() }));
+  await assertFails(setDoc(doc(db, "rate/bob"), { lastAt: serverTimestamp(), lastMsg: "x" }));
+});
+test("one batch cannot carry several messages", async () => {
+  const db = as("alice");
+  const b = writeBatch(db);
+  const c = collection(db, "chats/c1/messages");
+  const m1 = doc(c), m2 = doc(c);
+  b.set(m1, { from: "alice", type: "text", text: "1", at: serverTimestamp() });
+  b.set(m2, { from: "alice", type: "text", text: "2", at: serverTimestamp() });
+  b.set(doc(db, "rate/alice"), { lastAt: serverTimestamp(), lastMsg: m1.id });
+  await assertFails(b.commit());
+});
+test("call candidates: own numbered ids only, live calls only", async () => {
+  const db = as("alice");
+  const cand = { from: "alice", candidate: "c", sdpMid: "0", sdpMLineIndex: 0 };
+  await assertSucceeds(setDoc(doc(db, "calls/k1/candidates/alice_0"), cand));
+  await assertFails(setDoc(doc(db, "calls/k1/candidates/alice_100"), cand));
+  await assertFails(setDoc(doc(db, "calls/k1/candidates/random"), cand));
 });
 test("typing: own key only, nothing else on the chat", async () => {
   await assertSucceeds(updateDoc(doc(as("alice"), "chats/c1"), { "typing.alice": serverTimestamp() }));

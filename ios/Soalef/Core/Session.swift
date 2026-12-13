@@ -5,6 +5,7 @@ import FirebaseAuth
 import FirebaseCore
 import FirebaseFirestore
 import GoogleSignIn
+import FirebaseMessaging
 import Observation
 
 /// App-wide session: who is signed in, their public profile and their private (server-owned) data.
@@ -62,6 +63,18 @@ final class Session {
             return
         }
         phase = priv.onboarded ? .ready : .needsProfile
+        if priv.onboarded { registerPushTokenOnce() }
+    }
+
+    /// The FCM token often arrives before sign-in; attach it to the account once we are signed in.
+    private var pushRegisteredFor: String?
+    private func registerPushTokenOnce() {
+        guard let uid, pushRegisteredFor != uid else { return }
+        pushRegisteredFor = uid
+        Task {
+            guard let token = try? await Messaging.messaging().token() else { pushRegisteredFor = nil; return }
+            do { try await API.call("registerPushToken", ["token": token]) } catch { pushRegisteredFor = nil }
+        }
     }
 
     // MARK: Sign in with Apple
@@ -98,9 +111,18 @@ final class Session {
         try await Auth.auth().signIn(with: credential)
     }
 
+    /// Detaches this phone from the account first, so the next person to sign in here
+    /// never receives this account's notifications.
     func signOut() {
-        GIDSignIn.sharedInstance.signOut()
-        try? Auth.auth().signOut()
+        Task {
+            if let token = try? await Messaging.messaging().token() {
+                try? await API.call("unregisterPushToken", ["token": token])
+            }
+            try? await Messaging.messaging().deleteToken()
+            pushRegisteredFor = nil
+            GIDSignIn.sharedInstance.signOut()
+            try? Auth.auth().signOut()
+        }
     }
 
     /// Account deletion. Accounts created with Apple must also revoke the Apple token
@@ -115,7 +137,10 @@ final class Session {
             try await Auth.auth().revokeToken(withAuthorizationCode: code)
         }
         try await API.call("deleteAccount")
-        signOut()
+        try? await Messaging.messaging().deleteToken()
+        pushRegisteredFor = nil
+        GIDSignIn.sharedInstance.signOut()
+        try? Auth.auth().signOut()
     }
 
     // MARK: Nonce helpers

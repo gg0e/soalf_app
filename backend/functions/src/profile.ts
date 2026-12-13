@@ -5,6 +5,7 @@ import { callableOpts, db, fail, FieldValue, moveGems, oneOf, requireUser, str, 
 import { cleanName, validateName } from "./names";
 import { MIN_AGE, NAME_COOLDOWN_DAYS, ONLINE_WINDOW_MS, WELCOME_GEMS } from "./config";
 import { COUNTRIES } from "./countries";
+import { carriedRestriction } from "./identity";
 
 export const GENDERS = ["male", "female"] as const;
 
@@ -36,6 +37,12 @@ export const completeOnboarding = onCall(callableOpts, async (req) => {
   const age = ageOn(birth);
   if (age < MIN_AGE) fail("failed-precondition", "لازم يكون عمرك 18 سنة أو أكثر");
   if (age > 100) fail("invalid-argument", "تاريخ الميلاد غير صالح");
+  const restricted = await carriedRestriction(uid);
+  if (restricted) {
+    await db.doc(`private/${uid}`).set(
+      restricted.forever ? { bannedForever: true } : { suspendedUntil: restricted.until }, { merge: true });
+    fail("permission-denied", restricted.forever ? "حسابك محظور" : "حسابك موقوف مؤقتاً");
+  }
 
   await db.runTransaction(async (tx) => {
     const privRef = db.doc(`private/${uid}`);

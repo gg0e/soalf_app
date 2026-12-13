@@ -6,6 +6,8 @@ import { getStorage } from "firebase-admin/storage";
 import { getMessaging } from "firebase-admin/messaging";
 import { callableOpts, db, fail, FieldValue, requireUser, str, Timestamp } from "./util";
 import { CALL_RING_MS } from "./config";
+import { rememberRestriction } from "./identity";
+import { accountToken } from "./purchases";
 
 const TURN_KEY_ID = defineSecret("CLOUDFLARE_TURN_KEY_ID");
 const TURN_API_TOKEN = defineSecret("CLOUDFLARE_TURN_API_TOKEN");
@@ -18,6 +20,13 @@ const TURN_API_TOKEN = defineSecret("CLOUDFLARE_TURN_API_TOKEN");
  */
 export const deleteAccount = onCall(callableOpts, async (req) => {
   const uid = await requireUser(req, { allowIncomplete: true, allowSuspended: true });
+  // A banned or suspended account may delete itself (App Store rule), but the restriction
+  // follows its Apple/Google identity, so deleting is not a way around it.
+  const priv = (await db.doc(`private/${uid}`).get()).data();
+  if (priv?.bannedForever) await rememberRestriction(uid, null);
+  else if (priv?.suspendedUntil && (priv.suspendedUntil as Timestamp).toMillis() > Date.now()) {
+    await rememberRestriction(uid, priv.suspendedUntil as Timestamp);
+  }
   const friends = await db.collection(`friends/${uid}/list`).get();
   for (const f of friends.docs) await db.doc(`friends/${f.id}/list/${uid}`).delete();
   const [sent, received] = await Promise.all([
@@ -30,6 +39,10 @@ export const deleteAccount = onCall(callableOpts, async (req) => {
     await c.ref.update({ status: "ended", deletedMember: uid });
     await getStorage().bucket().deleteFiles({ prefix: `chat/${c.id}/`, force: true }).catch(() => undefined);
   }
+  const checks = await Promise.all(chats.docs.map((c) => db.collection("mediaChecks").where("chatId", "==", c.id).get()));
+  await Promise.all(checks.flatMap((q) => q.docs.map((d) => d.ref.delete())));
+  const calls = await db.collection("calls").where("members", "array-contains", uid).get();
+  await Promise.all(calls.docs.map((d) => db.recursiveDelete(d.ref)));
   await db.recursiveDelete(db.doc(`private/${uid}`));
   await db.recursiveDelete(db.doc(`friends/${uid}`));
   await Promise.all([
@@ -37,6 +50,7 @@ export const deleteAccount = onCall(callableOpts, async (req) => {
     db.doc(`queue/${uid}`).delete(),
     db.doc(`matchSignals/${uid}`).delete(),
     db.doc(`rate/${uid}`).delete(),
+    db.doc(`purchaseTokens/${accountToken(uid)}`).delete(),
   ]);
   await getAuth().deleteUser(uid);
   return { ok: true };

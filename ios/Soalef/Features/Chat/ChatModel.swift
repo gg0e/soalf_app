@@ -69,10 +69,18 @@ final class ChatModel {
         let wait = 0.8 - Date.now.timeIntervalSince(lastSent)
         if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
         lastSent = .now
-        let batch = db.batch()
-        batch.setData(data, forDocument: ref)
-        batch.setData(["lastAt": FieldValue.serverTimestamp()], forDocument: db.document("rate/\(me)"))
-        try await batch.commit()
+        func attempt() async throws {
+            let batch = db.batch()
+            batch.setData(data, forDocument: ref)
+            batch.setData(["lastAt": FieldValue.serverTimestamp(), "lastMsg": ref.documentID], forDocument: db.document("rate/\(me)"))
+            try await batch.commit()
+        }
+        do { try await attempt() } catch {
+            // A slow network can land two sends closer than the server's 600 ms limit: retry once.
+            try? await Task.sleep(for: .seconds(1))
+            lastSent = .now
+            try await attempt()
+        }
     }
 
     func send(text: String) {

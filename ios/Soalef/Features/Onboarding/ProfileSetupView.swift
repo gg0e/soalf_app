@@ -46,8 +46,7 @@ struct ProfileSetupView: View {
                     Toggle("أوافق على الإرشادات والشروط", isOn: $agreed).tint(Palette.orange)
                 } footer: {
                     // Links live outside the toggle so tapping them opens the page instead of switching it.
-                    Text("اقرأ [إرشادات المجتمع](\(Links.guidelines.absoluteString)) و[شروط الاستخدام](\(Links.terms.absoluteString)). ما نتسامح مع أي إساءة، وأي مخالفة تؤدي لحظر الحساب.")
-                        .tint(Palette.accentText)
+                    Text(agreementText).tint(Palette.accentText)
                 }
             }
             .scrollContentBackground(.hidden)
@@ -68,6 +67,12 @@ struct ProfileSetupView: View {
             }
         }
         .toast($error)
+    }
+
+    /// Built as an AttributedString so the links are real, tappable links.
+    private var agreementText: AttributedString {
+        let md = "اقرأ [إرشادات المجتمع](\(Links.guidelines.absoluteString)) و[شروط الاستخدام](\(Links.terms.absoluteString)). ما نتسامح مع أي إساءة، وأي مخالفة تؤدي لحظر الحساب."
+        return (try? AttributedString(markdown: md)) ?? AttributedString(md)
     }
 
     private func submit() {
@@ -94,6 +99,9 @@ enum NameRules {
         if n.count > 20 { return "٢٠ حرف كحد أقصى" }
         let arabic = n.range(of: "[\\u0600-\\u06FF]", options: .regularExpression) != nil
         let latin = n.range(of: "[A-Za-z]", options: .regularExpression) != nil
+        if n.range(of: "^[\\u0621-\\u064A\\u06AF\\u0686\\u067E\\u06A4\\u06A9\\u06CC\\u0698\\u06D5\\u0660-\\u0669A-Za-z0-9 _.]+$", options: .regularExpression) == nil {
+            return "استخدم حروف وأرقام بس"
+        }
         if arabic && latin { return "لا تخلط عربي وإنگليزي" }
         if n.range(of: "\\d{4,}", options: .regularExpression) != nil { return "ممنوع أرقام بالاسم" }
         return nil

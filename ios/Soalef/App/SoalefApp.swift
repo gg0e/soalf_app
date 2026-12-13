@@ -2,6 +2,7 @@ import SwiftUI
 import FirebaseCore
 import FirebaseAppCheck
 import FirebaseMessaging
+import FirebaseAuth
 import GoogleSignIn
 import UserNotifications
 
@@ -30,7 +31,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, MessagingDelegate, UNU
     }
 
     func messaging(_ messaging: Messaging, didReceiveRegistrationToken fcmToken: String?) {
-        guard let fcmToken else { return }
+        // Only attach the token to a signed-in account; Session also registers it after sign-in.
+        guard let fcmToken, Auth.auth().currentUser != nil else { return }
         Task { try? await API.call("registerPushToken", ["token": fcmToken]) }
     }
 

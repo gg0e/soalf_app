@@ -8,10 +8,13 @@ service cloud.firestore {
     function isMe(uid) { return signedIn() && request.auth.uid == uid; }
     function chat(chatId) { return get(/databases/$(database)/documents/chats/$(chatId)).data; }
     function isMember(chatId) { return signedIn() && request.auth.uid in chat(chatId).members; }
-    // Photos and voice notes unlock in random chats only after a real conversation.
+    // Photos and voice notes unlock in random chats only after a real conversation:
+    // both people must have sent at least 5 messages.
     function mediaUnlocked(chatId) {
       let c = chat(chatId);
-      return c.kind == 'friend' || c.get('msgCount', 0) >= 10;
+      let counts = c.get('counts', {});
+      return c.kind == 'friend'
+        || (counts.get(c.members[0], 0) >= 5 && counts.get(c.members[1], 0) >= 5);
     }
 
     // get only: nobody can list or search the user base.
@@ -31,14 +34,17 @@ service cloud.firestore {
     }
 
     // Send-rate marker: written in the same batch as every message, at most every 600 ms.
+    // It names the one message it allows, so a batch cannot carry several messages.
     match /rate/{uid} {
       allow read: if isMe(uid);
       allow create: if isMe(uid)
-        && request.resource.data.keys().hasOnly(['lastAt'])
-        && request.resource.data.lastAt == request.time;
-      allow update: if isMe(uid)
-        && request.resource.data.keys().hasOnly(['lastAt'])
+        && request.resource.data.keys().hasOnly(['lastAt', 'lastMsg'])
         && request.resource.data.lastAt == request.time
+        && request.resource.data.lastMsg is string;
+      allow update: if isMe(uid)
+        && request.resource.data.keys().hasOnly(['lastAt', 'lastMsg'])
+        && request.resource.data.lastAt == request.time
+        && request.resource.data.lastMsg is string
         && request.time > resource.data.lastAt + duration.value(600, 'ms');
       allow delete: if false;
     }
@@ -72,6 +78,7 @@ service cloud.firestore {
           && request.resource.data.at == request.time
           && request.resource.data.keys().hasOnly(['from', 'type', 'text', 'media', 'at'])
           && getAfter(/databases/$(database)/documents/rate/$(request.auth.uid)).data.lastAt == request.time
+          && getAfter(/databases/$(database)/documents/rate/$(request.auth.uid)).data.lastMsg == messageId
           && validBody(chatId, messageId, request.resource.data);
       }
     }
@@ -115,7 +122,10 @@ service cloud.firestore {
         && request.resource.data.status in ['ringing', 'accepted', 'declined', 'ended', 'missed'];
       match /candidates/{cid} {
         allow read: if signedIn() && request.auth.uid in get(/databases/$(database)/documents/calls/$(callId)).data.members;
+        // At most 100 candidates per person per call: ids are "<uid>_<0..99>".
         allow create: if signedIn() && request.auth.uid in get(/databases/$(database)/documents/calls/$(callId)).data.members
+          && get(/databases/$(database)/documents/calls/$(callId)).data.status in ['ringing', 'accepted']
+          && cid.matches(request.auth.uid + '_[0-9]{1,2}')
           && request.resource.data.from == request.auth.uid
           && request.resource.data.keys().hasOnly(['from', 'candidate', 'sdpMid', 'sdpMLineIndex'])
           && request.resource.data.candidate is string && request.resource.data.candidate.size() < 2000;
