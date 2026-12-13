@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import FirebaseFirestore
 
@@ -101,6 +102,12 @@ struct FriendsView: View {
         }
         .toast($model.error)
         .onAppear { if let uid = session.uid { model.start(uid: uid) } }
+        .task(id: model.friends.isEmpty) {
+            // Calls can be answered from the lock screen, where iOS cannot ask for the microphone.
+            if !model.friends.isEmpty, AVAudioApplication.shared.recordPermission == .undetermined {
+                _ = await AVAudioApplication.requestRecordPermission()
+            }
+        }
     }
 }
 

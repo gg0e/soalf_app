@@ -51,6 +51,7 @@ export const deleteAccount = onCall(callableOpts, async (req) => {
     db.doc(`queue/${uid}`).delete(),
     db.doc(`matchSignals/${uid}`).delete(),
     db.doc(`rate/${uid}`).delete(),
+    db.doc(`callLocks/${uid}`).delete(),
     db.doc(`purchaseTokens/${accountToken(uid)}`).delete(),
   ]);
   await getAuth().deleteUser(uid);
@@ -66,25 +67,31 @@ async function iceServers(): Promise<unknown> {
   return r?.ok ? (await r.json()).iceServers : [{ urls: ["stun:stun.cloudflare.com:3478"] }];
 }
 
-async function inCall(uid: string): Promise<boolean> {
-  const live = await db.collection("calls").where("members", "array-contains", uid)
-    .where("status", "in", ["ringing", "accepted"]).limit(5).get();
-  return live.docs.some((d) => {
-    const s = d.data();
-    const at = (s.at as Timestamp).toMillis();
-    return s.status === "ringing" ? at > Date.now() - CALL_RING_MS : at > Date.now() - 4 * 3_600_000;
-  });
+/** A call that still holds its members (ringing recently, or connected). */
+function isLive(c: FirebaseFirestore.DocumentData | undefined): boolean {
+  if (!c) return false;
+  const at = (c.at as Timestamp).toMillis();
+  if (c.status === "ringing") return at > Date.now() - CALL_RING_MS;
+  return c.status === "accepted" && at > Date.now() - 4 * 3_600_000;
 }
 
-/** Voice calls are for friends only. Returns short-lived TURN credentials so calls connect on any network. */
 export const startCall = onCall({ ...callableOpts, secrets: [TURN_KEY_ID, TURN_API_TOKEN, APNS_KEY_ID, APNS_TEAM_ID, APNS_AUTH_KEY] }, async (req) => {
   const uid = await requireUser(req);
   const peer = str(req.data?.uid, "الصديق", 128);
   if (!(await db.doc(`friends/${uid}/list/${peer}`).get()).exists) fail("permission-denied", "المكالمات للأصدقاء فقط");
-  if (await inCall(uid)) fail("failed-precondition", "عندك مكالمة شغالة");
-  if (await inCall(peer)) fail("failed-precondition", "صديقك بمكالمة ثانية هسه");
   const callRef = db.collection("calls").doc();
-  await callRef.set({ caller: uid, callee: peer, members: [uid, peer], status: "ringing", at: Timestamp.now() });
+  // One lock per person, taken in a transaction: two calls at the same moment cannot both ring.
+  await db.runTransaction(async (tx) => {
+    const locks = await tx.getAll(db.doc(`callLocks/${uid}`), db.doc(`callLocks/${peer}`));
+    const held = await Promise.all(locks.map((l) => {
+      const id = l.data()?.callId as string | undefined;
+      return id ? tx.get(db.doc(`calls/${id}`)) : Promise.resolve(undefined);
+    }));
+    if (isLive(held[0]?.data())) fail("failed-precondition", "عندك مكالمة شغالة");
+    if (isLive(held[1]?.data())) fail("failed-precondition", "صديقك بمكالمة ثانية هسه");
+    tx.set(callRef, { caller: uid, callee: peer, members: [uid, peer], status: "ringing", at: Timestamp.now() });
+    locks.forEach((l) => tx.set(l.ref, { callId: callRef.id }));
+  });
   const caller = (await db.doc(`profiles/${uid}`).get()).data()?.displayName ?? "صديق";
   // Ring through CallKit (works with the app closed); fall back to a normal notification.
   const rang = await sendVoipCall(peer, { callId: callRef.id, callerName: caller, caller: uid }).catch(() => false);

@@ -23,7 +23,14 @@ final class CallModel: NSObject {
     /// The Firestore id of this call once known.
     private(set) var callId: String?
     var muted = false { didSet { audioTrack?.isEnabled = !muted } }
-    var speaker = false { didSet { try? AVAudioSession.sharedInstance().overrideOutputAudioPort(speaker ? .speaker : .none) } }
+    var speaker = false {
+        didSet {
+            let rtc = RTCAudioSession.sharedInstance()
+            rtc.lockForConfiguration()
+            try? rtc.overrideOutputAudioPort(speaker ? .speaker : .none)
+            rtc.unlockForConfiguration()
+        }
+    }
     var seconds = 0
 
     private static let factory: RTCPeerConnectionFactory = {
@@ -69,7 +76,12 @@ final class CallModel: NSObject {
 
     /// Incoming call: fetch ICE servers, apply the caller's offer and reply with an answer.
     func answer(callId: String) async {
-        guard await AVAudioApplication.requestRecordPermission() else { decline(callId: callId); return }
+        // Answered from the lock screen without microphone access: say why instead of failing silently.
+        guard await AVAudioApplication.requestRecordPermission() else {
+            Self.decline(callId: callId)
+            state = .ended("فعّل المايك من الإعدادات حتى ترد")
+            return
+        }
         do {
             let ref = Firestore.firestore().document("calls/\(callId)")
             self.callId = callId

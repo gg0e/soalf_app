@@ -96,11 +96,14 @@ struct Message: Codable, Identifiable, Equatable {
 
     var isDeleted: Bool { deleted == true }
     /// Short text used when quoting this message in a reply.
+    /// Must match quoteOf() on the server, which rewrites any quote that differs.
     var quotePreview: String {
+        if isDeleted { return "رسالة محذوفة" }
+        if flagged == true { return "رسالة مخفية" }
         switch type {
-        case "text": String((text ?? "").prefix(100))
-        case "voice": "🎤 رسالة صوتية"
-        default: media?.secret == true ? "🔒 صورة سرية" : "📷 صورة"
+        case "text": return String((text ?? "").prefix(120))
+        case "voice": return "رسالة صوتية"
+        default: return media?.secret == true ? "صورة سرية" : "صورة"
         }
     }
 }

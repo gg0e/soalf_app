@@ -31,6 +31,8 @@ final class CallManager: NSObject {
     private let controller = CXCallController()
     private var registry: PKPushRegistry?
     private var reported: Set<String> = []
+    /// Calls seen by the listener whose caller profile is still loading.
+    private var pending: Set<String> = []
     private var endedLocally: Set<UUID> = []
     private var statusListener: ListenerRegistration?
     private var ringListener: ListenerRegistration?
@@ -87,7 +89,10 @@ final class CallManager: NSObject {
                     guard (x["callee"] as? String) == uid, x["offer"] != nil,
                           ((x["at"] as? Timestamp)?.dateValue() ?? .distantPast) > fresh else { continue }
                     let caller = x["caller"] as? String ?? ""
+                    guard !self.reported.contains(d.documentID), !self.pending.contains(d.documentID) else { continue }
+                    self.pending.insert(d.documentID)
                     Task {
+                        defer { self.pending.remove(d.documentID) }
                         let p = try? await Firestore.firestore().document("profiles/\(caller)").getDocument().data(as: Profile.self)
                         self.reportIncoming(callId: d.documentID, caller: caller, name: p?.displayName ?? "سوالف")
                     }
@@ -101,6 +106,9 @@ final class CallManager: NSObject {
 
     /// Every VoIP push must end in reportNewIncomingCall, or iOS stops delivering them.
     func reportIncoming(callId: String, caller: String, name: String, completion: (() -> Void)? = nil) {
+        // From the in-app listener (no completion) a known call is simply skipped. A VoIP push must
+        // always be reported, so a duplicate push is reported and ended at once below.
+        if completion == nil, reported.contains(callId) || active != nil { return }
         let uuid = UUID()
         let update = CXCallUpdate()
         update.remoteHandle = CXHandle(type: .generic, value: caller)

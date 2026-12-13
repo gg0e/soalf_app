@@ -114,14 +114,32 @@ export const moderateUpload = onObjectFinalized({ region: "europe-west1", retry:
 });
 
 /** Keeps chat previews, counters and unread badges in sync, notifies the other member, and lets the demo bot answer. */
+/** What a reply shows of the message it quotes. */
+export function quoteOf(o: FirebaseFirestore.DocumentData): string {
+  if (o.deleted) return "رسالة محذوفة";
+  if (o.flagged) return "رسالة مخفية";
+  if (o.type === "voice") return "رسالة صوتية";
+  if (o.type === "image") return o.media?.secret ? "صورة سرية" : "صورة";
+  return String(o.text ?? "").slice(0, 120);
+}
+
+async function verifyReply(ref: FirebaseFirestore.DocumentReference, chatId: string, r: { id?: unknown; from?: unknown; preview?: unknown }) {
+  const id = String(r.id ?? "");
+  const orig = /^[A-Za-z0-9]{1,40}$/.test(id) ? (await db.doc(`chats/${chatId}/messages/${id}`).get()).data() : undefined;
+  if (!orig) { await ref.update({ replyTo: FieldValue.delete() }); return; }
+  const fixed = { id, from: orig.from, preview: quoteOf(orig) };
+  if (fixed.from !== r.from || fixed.preview !== r.preview) await ref.update({ replyTo: fixed });
+}
+
 export const onMessageCreated = onDocumentCreated({ document: "chats/{chatId}/messages/{messageId}", region: "europe-west1" }, async (event) => {
   const m = event.data?.data();
   if (!m) return;
   const { chatId, messageId } = event.params;
   if (m.media) await settle(chatId, messageId);
+  // The quote is rebuilt from the original message, so nobody can put words in the other person's mouth.
+  if (m.replyTo) await verifyReply(event.data!.ref, chatId, m.replyTo);
   // Text filter: sexual words, phone numbers, links and handles are hidden for the receiver.
-  const violation = m.from === BOT_UID ? null
-    : (m.type === "text" ? textViolation(String(m.text ?? "")) : null) ?? (m.replyTo ? textViolation(String(m.replyTo.preview ?? "")) : null);
+  const violation = m.from === BOT_UID ? null : m.type === "text" ? textViolation(String(m.text ?? "")) : null;
   if (violation) await event.data!.ref.update({ flagged: true, flagReason: violation });
 
   const chatRef = db.doc(`chats/${chatId}`);
@@ -198,9 +216,18 @@ export const deleteMessage = onCall(callableOpts, async (req) => {
     deleted: true, text: FieldValue.delete(), media: FieldValue.delete(), replyTo: FieldValue.delete(),
   });
   if (m.media?.path) await getStorage().bucket().file(m.media.path).delete({ ignoreNotFound: true });
-  if (chat.data()!.lastMessage?.id === messageId) {
-    await chatRef.update({ "lastMessage.preview": "انحذفت رسالة" });
+  // Quotes of this message in later replies must not keep its text.
+  const replies = await msgRef.parent.where("replyTo.id", "==", messageId).limit(200).get();
+  if (!replies.empty) {
+    const b = db.batch();
+    replies.docs.forEach((d) => b.update(d.ref, { "replyTo.preview": "رسالة محذوفة" }));
+    await b.commit();
   }
+  // A deleted message no longer counts towards unlocking photos and voice notes.
+  await chatRef.update({
+    [`counts.${uid}`]: FieldValue.increment(-1),
+    ...(chat.data()!.lastMessage?.id === messageId ? { "lastMessage.preview": "انحذفت رسالة" } : {}),
+  });
   return { ok: true };
 });
 
