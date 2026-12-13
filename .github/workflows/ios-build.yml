@@ -26,10 +26,10 @@ jobs:
         env:
           PLIST: ${{ secrets.GOOGLE_SERVICE_INFO_PLIST }}
         run: |
-          if [ -z "$PLIST" ]; then echo "::warning::No GOOGLE_SERVICE_INFO_PLIST secret: the app builds but closes at launch."; exit 0; fi
           f=ios/Soalef/GoogleService-Info.plist
+          if [ -z "$PLIST" ] && [ ! -f $f ]; then echo "::warning::No Firebase config: the app builds but closes at launch."; exit 0; fi
           # The secret may hold the file's text as-is, or base64 of it.
-          if printf '%s' "$PLIST" | grep -q "<plist"; then printf '%s' "$PLIST" > $f; else printf '%s' "$PLIST" | base64 --decode > $f; fi
+          if [ -z "$PLIST" ]; then :; elif printf '%s' "$PLIST" | grep -q "<plist"; then printf '%s' "$PLIST" > $f; else printf '%s' "$PLIST" | base64 --decode > $f; fi
           plutil -lint $f
           # Google Sign-In needs the app's reversed client id as a URL scheme.
           rev=$(/usr/libexec/PlistBuddy -c "Print :REVERSED_CLIENT_ID" $f 2>/dev/null || true)
