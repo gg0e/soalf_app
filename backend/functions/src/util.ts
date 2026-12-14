@@ -9,7 +9,8 @@ export { FieldValue, Timestamp };
 /** Options shared by every callable: App Check is mandatory so only the genuine app can call. */
 export const callableOpts: CallableOptions = {
   region: "europe-west1",
-  enforceAppCheck: process.env.FUNCTIONS_EMULATOR !== "true",
+  // APP_CHECK=off only for test builds installed outside the App Store (they cannot get App Attest tokens).
+  enforceAppCheck: process.env.FUNCTIONS_EMULATOR !== "true" && process.env.APP_CHECK !== "off",
   consumeAppCheckToken: false,
 };
 

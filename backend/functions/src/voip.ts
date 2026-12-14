@@ -54,6 +54,7 @@ export async function sendVoipCall(uid: string, payload: { callId: string; calle
   const priv = (await db.doc(`private/${uid}`).get()).data();
   const voip = priv?.voip as { token: string; sandbox: boolean } | undefined;
   if (!voip?.token) return false;
+  if (!APNS_AUTH_KEY.value().includes("PRIVATE KEY")) return false; // APNs key not set up yet: fall back to FCM
   const host = voip.sandbox ? "api.sandbox.push.apple.com" : "api.push.apple.com";
   const r = await post(host, voip.token, payload);
   if (r.status === 410 || r.reason === "BadDeviceToken" || r.reason === "Unregistered") {
