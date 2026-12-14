@@ -19,8 +19,7 @@ final class AppCheckFactory: NSObject, AppCheckProviderFactory {
 
 final class AppDelegate: NSObject, UIApplicationDelegate, MessagingDelegate, UNUserNotificationCenterDelegate {
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
-        AppCheck.setAppCheckProviderFactory(AppCheckFactory())
-        FirebaseApp.configure()
+        // Firebase is configured in SoalefApp.init(), which runs before this method.
         Messaging.messaging().delegate = self
         UNUserNotificationCenter.current().delegate = self
         // PushKit must be ready at launch so a VoIP push can wake the app and ring through CallKit.
@@ -58,8 +57,19 @@ final class AppDelegate: NSObject, UIApplicationDelegate, MessagingDelegate, UNU
 @main
 struct SoalefApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @State private var session = Session()
-    @State private var store = StoreService()
+    @State private var session: Session
+    @State private var store: StoreService
+
+    init() {
+        // SwiftUI builds the App (and its Session) before the app delegate's didFinishLaunching,
+        // so Firebase must be configured here, before anything touches Auth or Firestore.
+        if FirebaseApp.app() == nil {
+            AppCheck.setAppCheckProviderFactory(AppCheckFactory())
+            FirebaseApp.configure()
+        }
+        _session = State(initialValue: Session())
+        _store = State(initialValue: StoreService())
+    }
     @AppStorage("appearance") private var appearance: AppearanceMode = .system
 
     var body: some Scene {
