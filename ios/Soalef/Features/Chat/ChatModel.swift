@@ -78,7 +78,7 @@ final class ChatModel {
 
     private func commit(_ ref: DocumentReference, _ data: [String: Any]) async throws {
         #if PREVIEW
-        ref.setData(data)   // offline: lands in the local cache at once
+        ref.setData(data) { _ in }   // offline: lands in the local cache at once
         Demo.messageSent(chatId: chatId, id: ref.documentID, data: data)
         return
         #endif

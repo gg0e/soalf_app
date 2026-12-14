@@ -43,16 +43,16 @@ enum Demo {
         case "completeOnboarding": return onboard(data)
         case "findMatch": return try await findMatch(poll: data["poll"] as? Bool ?? false)
         case "endChat", "blockUser":
-            if let id = data["chatId"] as? String { db.document("chats/\(id)").updateData(["status": "ended"]) }
+            if let id = data["chatId"] as? String { db.document("chats/\(id)").updateData(["status": "ended"]) { _ in } }
         case "reportUser":
-            if let id = data["chatId"] as? String { db.document("chats/\(id)").updateData(["status": "ended"]) }
+            if let id = data["chatId"] as? String { db.document("chats/\(id)").updateData(["status": "ended"]) { _ in } }
         case "markRead":
-            if let id = data["chatId"] as? String { db.document("chats/\(id)").updateData(["unread.\(me)": 0]) }
+            if let id = data["chatId"] as? String { db.document("chats/\(id)").updateData(["unread.\(me)": 0]) { _ in } }
         case "hideChat":
-            if let id = data["chatId"] as? String { db.document("chats/\(id)").updateData(["hiddenFor": FieldValue.arrayUnion([me])]) }
+            if let id = data["chatId"] as? String { db.document("chats/\(id)").updateData(["hiddenFor": FieldValue.arrayUnion([me])]) { _ in } }
         case "deleteMessage":
             if let c = data["chatId"] as? String, let m = data["messageId"] as? String {
-                db.document("chats/\(c)/messages/\(m)").updateData(["deleted": true, "text": FieldValue.delete(), "replyTo": FieldValue.delete()])
+                db.document("chats/\(c)/messages/\(m)").updateData(["deleted": true, "text": FieldValue.delete(), "replyTo": FieldValue.delete()]) { _ in }
             }
         case "sendFriendRequest":
             guard let id = data["chatId"] as? String, let peer = try await peerOf(id) else { return [:] }
@@ -60,14 +60,14 @@ enum Demo {
             return ["status": "friends", "chatId": id]
         case "respondFriendRequest":
             let from = data["from"] as? String ?? ""
-            db.document("friendRequests/\(from)_\(me)").delete()
+            db.document("friendRequests/\(from)_\(me)").delete { _ in }
             if data["accept"] as? Bool == true { makeFriends(from, chatId: openChat(with: from, kind: "friend")) }
         case "removeFriend":
-            if let uid = data["uid"] as? String { db.document("friends/\(me)/list/\(uid)").delete() }
+            if let uid = data["uid"] as? String { db.document("friends/\(me)/list/\(uid)").delete { _ in } }
         case "updateProfile":
-            db.document("profiles/\(me)").updateData(data)
+            db.document("profiles/\(me)").updateData(data) { _ in }
         case "deleteAccount":
-            db.document("private/\(me)").delete(); db.document("profiles/\(me)").delete()
+            db.document("private/\(me)").delete { _ in }; db.document("profiles/\(me)").delete { _ in }
         case "startCall", "getIceServers":
             throw API.Failure(message: "المكالمات تشتغل بعد ربط الخادم")
         case "openSecretMedia":
@@ -89,14 +89,14 @@ enum Demo {
         db.document("profiles/\(me)").setData([
             "displayName": d["displayName"] ?? "", "gender": d["gender"] ?? "male", "country": d["country"] ?? "IQ",
             "age": age, "avatar": Int.random(in: 0..<8), "plus": false, "lastSeen": now,
-        ])
-        db.document("private/\(me)").setData(["gems": 120, "onboarded": true])
-        db.document("stats/online").setData(["count": 1284, "at": now])
+        ]) { _ in }
+        db.document("private/\(me)").setData(["gems": 120, "onboarded": true]) { _ in }
+        db.document("stats/online").setData(["count": 1284, "at": now]) { _ in }
         for p in personas { writeProfile(p) }
         // Something to look at on every tab.
         let sara = personas[2], ali = personas[1]
         makeFriends(sara.id, chatId: openChat(with: sara.id, kind: "friend", greeting: "هلا! شلونك اليوم؟ 🌙"))
-        db.document("friendRequests/\(ali.id)_\(me)").setData(["from": ali.id, "to": me, "at": now])
+        db.document("friendRequests/\(ali.id)_\(me)").setData(["from": ali.id, "to": me, "at": now]) { _ in }
         return ["ok": true]
     }
 
@@ -104,7 +104,7 @@ enum Demo {
         db.document("profiles/\(p.id)").setData([
             "displayName": p.name, "gender": p.gender, "country": p.country, "age": p.age,
             "avatar": p.avatar, "plus": false, "lastSeen": now,
-        ])
+        ]) { _ in }
     }
 
     // MARK: Matching
@@ -123,14 +123,14 @@ enum Demo {
         ref.setData([
             "members": [me, peer], "kind": kind, "status": "active", "msgCount": 0,
             "counts": [me: 0, peer: 0], "unread": [me: 0, peer: 0], "lastMessageAt": now, "startedAt": now,
-        ])
+        ]) { _ in }
         if let greeting { botSays(greeting, in: ref.documentID, from: peer, after: 1.5) }
         return ref.documentID
     }
 
     private static func makeFriends(_ peer: String, chatId: String) {
-        db.document("friends/\(me)/list/\(peer)").setData(["chatId": chatId, "since": now])
-        db.document("chats/\(chatId)").updateData(["kind": "friend"])
+        db.document("friends/\(me)/list/\(peer)").setData(["chatId": chatId, "since": now]) { _ in }
+        db.document("chats/\(chatId)").updateData(["kind": "friend"]) { _ in }
     }
 
     private static func peerOf(_ chatId: String) async throws -> String? {
@@ -149,7 +149,7 @@ enum Demo {
             "lastMessage": ["id": id, "from": from, "preview": preview, "type": type],
             "lastMessageAt": now, "msgCount": FieldValue.increment(Int64(1)),
             "counts.\(from)": FieldValue.increment(Int64(1)), "hiddenFor": [],
-        ])
+        ]) { _ in }
         guard from == me else { return }
         Task {
             guard let peer = try? await peerOf(chatId), isDemo(peer) else { return }
@@ -162,13 +162,13 @@ enum Demo {
     private static func botSays(_ text: String, in chatId: String, from peer: String, after delay: Double) {
         Task {
             try? await Task.sleep(for: .seconds(delay))
-            db.document("chats/\(chatId)").updateData(["typing.\(peer)": now])
+            db.document("chats/\(chatId)").updateData(["typing.\(peer)": now]) { _ in }
             try? await Task.sleep(for: .seconds(Double.random(in: 1.5...3)))
             let ref = db.collection("chats/\(chatId)/messages").document()
             let msg: [String: Any] = ["from": peer, "type": "text", "text": text, "at": now]
-            ref.setData(msg)
+            ref.setData(msg) { _ in }
             messageSent(chatId: chatId, id: ref.documentID, data: msg)
-            db.document("chats/\(chatId)").updateData(["unread.\(me)": FieldValue.increment(Int64(1)), "typing.\(peer)": FieldValue.delete()])
+            db.document("chats/\(chatId)").updateData(["unread.\(me)": FieldValue.increment(Int64(1)), "typing.\(peer)": FieldValue.delete()]) { _ in }
         }
     }
 }
