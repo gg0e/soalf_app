@@ -40,6 +40,13 @@ jobs:
           rev=$(/usr/libexec/PlistBuddy -c "Print :REVERSED_CLIENT_ID" $f 2>/dev/null || true)
           if [ -n "$rev" ]; then sed -i '' "s|com.googleusercontent.apps.REPLACE_ME|$rev|" ios/project.yml; fi
 
+      - name: Preview flag (app target only)
+        if: matrix.flavor == 'preview'
+        working-directory: ios
+        run: |
+          perl -0pi -e 's/(\n        PRODUCT_BUNDLE_IDENTIFIER: com\.soalef\.app\n)/$1        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "\$(inherited) PREVIEW"\n/' project.yml
+          grep -n "PREVIEW" project.yml
+
       - name: Generate project
         working-directory: ios
         run: |
@@ -60,7 +67,6 @@ jobs:
             -destination 'generic/platform=iOS' -derivedDataPath build \
             -clonedSourcePackagesDirPath .spm \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" SKIP_CRASHLYTICS=1 \
-            ${{ matrix.flavor == 'preview' && 'SWIFT_ACTIVE_COMPILATION_CONDITIONS=PREVIEW' || '' }} \
             build 2>&1 | tee build.log | grep -E "error:|warning: .*(deprecated|Sendable)|BUILD (SUCCEEDED|FAILED)" || true
           grep -q "BUILD SUCCEEDED" build.log
 
@@ -102,11 +108,21 @@ jobs:
     # Launches the app in the iOS Simulator and reports any crash with its stack trace.
     runs-on: macos-15
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: [release, preview]
     steps:
       - uses: actions/checkout@v5
 
       - name: Select Xcode
         run: sudo xcode-select -s "$(ls -d /Applications/Xcode_16*.app | sort -V | tail -1)"
+
+      - name: Preview flag (app target only)
+        if: matrix.flavor == 'preview'
+        working-directory: ios
+        run: |
+          perl -0pi -e 's/(\n        PRODUCT_BUNDLE_IDENTIFIER: com\.soalef\.app\n)/$1        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "\$(inherited) PREVIEW"\n/' project.yml
 
       - name: Generate project
         working-directory: ios
@@ -148,4 +164,4 @@ jobs:
           python3 .github/scripts/crash_report.py > crash.txt
           report=$(printf 'alive=%s\n%s\n--- log ---\n%s' "$alive" "$(cat crash.txt)" "$(cat applog.txt)")
           msg=$(printf '%s' "$report" | head -120 | sed -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
-          if [ "$alive" = yes ] && grep -q NO_CRASH_REPORT crash.txt; then echo "::notice title=Simulator launch OK::$msg"; else echo "::error title=Simulator crash::$msg"; exit 1; fi
+          if [ "$alive" = yes ] && grep -q NO_CRASH_REPORT crash.txt; then echo "::notice title=Simulator launch OK (${{ matrix.flavor }})::$msg"; else echo "::error title=Simulator crash (${{ matrix.flavor }})::$msg"; exit 1; fi
