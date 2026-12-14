@@ -91,3 +91,55 @@ jobs:
           name: build-log
           path: ios/build.log
           if-no-files-found: ignore
+
+  simulator-smoke:
+    # Launches the app in the iOS Simulator and reports any crash with its stack trace.
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Select Xcode
+        run: sudo xcode-select -s "$(ls -d /Applications/Xcode_16*.app | sort -V | tail -1)"
+
+      - name: Generate project
+        working-directory: ios
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Cache Swift packages
+        uses: actions/cache@v5
+        with:
+          path: ios/.spm
+          key: spm-sim-${{ hashFiles('ios/project.yml') }}
+
+      - name: Build for simulator (Release)
+        working-directory: ios
+        run: |
+          set -o pipefail
+          xcodebuild -project Soalef.xcodeproj -scheme Soalef -configuration Release \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath simbuild \
+            -clonedSourcePackagesDirPath .spm CODE_SIGNING_ALLOWED=NO SKIP_CRASHLYTICS=1 build > sim.log 2>&1 \
+            || { grep -E "error:" sim.log | sort -u | head -40; exit 1; }
+          app=simbuild/Build/Products/Release-iphonesimulator/Soalef.app
+          codesign --force --deep --sign - "$app"
+          echo "APP=$PWD/$app" >> $GITHUB_ENV
+
+      - name: Launch and watch for crashes
+        run: |
+          udid=$(xcrun simctl list devices available -j | python3 -c "import json,sys;d=json.load(sys.stdin)['devices'];print(next(x['udid'] for k,v in d.items() if 'iOS' in k for x in v if x['name'].startswith('iPhone')))")
+          xcrun simctl boot "$udid"; xcrun simctl bootstatus "$udid" -b
+          xcrun simctl install "$udid" "$APP"
+          xcrun simctl launch "$udid" com.soalef.app
+          sleep 25
+          if xcrun simctl spawn "$udid" launchctl list | grep -q com.soalef.app; then alive=yes; else alive=no; fi
+          echo "alive=$alive"
+          xcrun simctl io "$udid" screenshot screen.png || true
+          xcrun simctl spawn "$udid" log show --last 3m --style compact \
+            --predicate 'process == "Soalef" AND (messageType == error OR messageType == fault OR eventMessage CONTAINS[c] "fatal" OR eventMessage CONTAINS[c] "exception")' \
+            2>/dev/null | tail -40 > applog.txt || true
+          python3 .github/scripts/crash_report.py > crash.txt
+          report=$(printf 'alive=%s\n%s\n--- log ---\n%s' "$alive" "$(cat crash.txt)" "$(cat applog.txt)")
+          msg=$(printf '%s' "$report" | head -120 | sed -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')
+          if [ "$alive" = yes ] && grep -q NO_CRASH_REPORT crash.txt; then echo "::notice title=Simulator launch OK::$msg"; else echo "::error title=Simulator crash::$msg"; exit 1; fi
