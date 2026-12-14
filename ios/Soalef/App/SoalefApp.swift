@@ -66,6 +66,9 @@ struct SoalefApp: App {
         if FirebaseApp.app() == nil {
             AppCheck.setAppCheckProviderFactory(AppCheckFactory())
             FirebaseApp.configure()
+            #if PREVIEW
+            Demo.start()   // preview build: no server, everything stays on the phone
+            #endif
         }
         _session = State(initialValue: Session())
         _store = State(initialValue: StoreService())

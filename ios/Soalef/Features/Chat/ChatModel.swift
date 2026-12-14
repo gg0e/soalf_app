@@ -67,7 +67,21 @@ final class ChatModel {
     /// Every message travels in a batch with the sender's rate marker; the server rules
     /// reject messages sent faster than one every 600 ms.
     private var lastSent = Date.distantPast
+    /// Server time in real builds; the phone's clock in the offline preview build.
+    private var stamp: Any {
+        #if PREVIEW
+        Timestamp(date: .now)
+        #else
+        FieldValue.serverTimestamp()
+        #endif
+    }
+
     private func commit(_ ref: DocumentReference, _ data: [String: Any]) async throws {
+        #if PREVIEW
+        ref.setData(data)   // offline: lands in the local cache at once
+        Demo.messageSent(chatId: chatId, id: ref.documentID, data: data)
+        return
+        #endif
         let wait = 0.8 - Date.now.timeIntervalSince(lastSent)
         if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
         lastSent = .now
@@ -89,7 +103,7 @@ final class ChatModel {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, chat?.isActive == true else { return }
         let ref = db.collection("chats/\(chatId)/messages").document()
-        var data: [String: Any] = ["from": me, "type": "text", "text": String(t.prefix(2000)), "at": FieldValue.serverTimestamp()]
+        var data: [String: Any] = ["from": me, "type": "text", "text": String(t.prefix(2000)), "at": stamp]
         if let reply = takeReply() { data["replyTo"] = reply }
         Task {
             do { try await commit(ref, data) }
@@ -100,6 +114,10 @@ final class ChatModel {
     /// Uploads first, then writes the message pointing at the uploaded file.
     func send(media data: Data, type: String, contentType: String, ext: String, secret: Bool, durationMs: Int? = nil, size: CGSize? = nil) async {
         guard chat?.isActive == true, chat?.mediaUnlocked == true else { return }
+        #if PREVIEW
+        notice = "الصور والرسائل الصوتية تشتغل بعد ربط الخادم"
+        return
+        #endif
         uploading = true
         defer { uploading = false }
         let ref = db.collection("chats/\(chatId)/messages").document()
@@ -151,7 +169,7 @@ final class ChatModel {
     func userIsTyping() {
         guard chat?.isActive == true, Date.now.timeIntervalSince(lastTyping) > 3 else { return }
         lastTyping = .now
-        db.document("chats/\(chatId)").updateData(["typing.\(me)": FieldValue.serverTimestamp()])
+        db.document("chats/\(chatId)").updateData(["typing.\(me)": stamp])
     }
 
     // MARK: Actions

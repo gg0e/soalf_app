@@ -13,6 +13,9 @@ enum API {
 
     @discardableResult
     static func call(_ name: String, _ data: [String: Any] = [:]) async throws -> [String: Any] {
+        #if PREVIEW
+        return try await Demo.handle(name, data)
+        #else
         do {
             let result = try await functions.httpsCallable(name).call(data)
             return result.data as? [String: Any] ?? [:]
@@ -21,6 +24,7 @@ enum API {
         } catch {
             throw Failure(message: "تأكد من الإنترنت وجرّب مرة ثانية")
         }
+        #endif
     }
 
     /// Our server writes its own messages in Arabic; system errors (English codes) get a friendly Arabic text.

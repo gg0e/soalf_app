@@ -56,7 +56,11 @@ final class Session {
             phase = .loading
             let current = uid
             Task { [weak self] in
+                #if PREVIEW
+                try? await Task.sleep(for: .seconds(1))
+                #else
                 try? await Task.sleep(for: .seconds(6))
+                #endif
                 guard let self, self.uid == current, case .loading = self.phase else { return }
                 self.phase = .needsProfile
             }
